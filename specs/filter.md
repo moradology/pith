@@ -139,7 +139,7 @@ Always rejected:
 ### Binary Formats
 ```
 .png .jpg .jpeg .gif .webp .ico .svg .bmp .tiff
-.wasm .so .dll .dylib .exe .bin .o .a .lib
+.wasm .so .dll .dylib .exe .bin .o .a .lib .pyc .pyo
 .zip .tar .gz .bz2 .xz .7z .rar .tgz
 .pdf .doc .docx .xls .xlsx .ppt .pptx
 .mp3 .mp4 .wav .avi .mov .mkv .flac .ogg

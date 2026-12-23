@@ -308,6 +308,7 @@ impl Extractor<'_> {
         } else {
             self.visibility(&name, scope)
         };
+        let is_fixture = decorators.contains("fixture");
         let header = decorators + &self.definition_header(node);
         let location = location(outer);
         let body = node.child_by_field_name("body");
@@ -319,12 +320,15 @@ impl Extractor<'_> {
             .and_then(|first| self.docstring(first));
 
         if node.kind() == "function_definition" {
+            // Fixtures can have any name.
+            let is_test = name.starts_with("test_") && !is_fixture;
             scope.push(Declaration::Function {
                 name,
                 signature: header,
                 visibility,
                 location,
                 is_async: node.child(0).is_some_and(|c| c.kind() == "async"),
+                is_test,
                 doc,
             });
             return;
@@ -894,6 +898,7 @@ def __private_func():
 ";
         let opts = ExtractOptions {
             include_private: true,
+            include_tests: true,
             ..Default::default()
         };
         let (_, decls) = extract(code, &opts).unwrap().into_parts();
@@ -931,6 +936,7 @@ async def fetch_data(url: str) -> bytes:
         let opts = ExtractOptions {
             include_docs: true,
             include_private,
+            include_tests: include_private,
         };
         extract(code, &opts).unwrap().into_parts()
     }
@@ -1506,5 +1512,14 @@ class Public:
             extract_with(&code[..end], true);
             extract_with(&code[end..], false);
         }
+    }
+
+    #[test]
+    fn test_fixtures_are_not_tests() {
+        let code = "def test_a(): ...\n@pytest.fixture\ndef test_client(): ...\n";
+        let (_, declarations) = extract_with(code, true);
+        let is_test = |d: &Declaration| matches!(d, Declaration::Function { is_test: true, .. });
+        let tests: Vec<bool> = declarations.iter().map(is_test).collect();
+        assert_eq!(tests, [true, false]);
     }
 }

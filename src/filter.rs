@@ -144,7 +144,7 @@ impl std::fmt::Display for RejectReason {
 const BLOCKLISTED_EXTENSIONS: &[&str] = &[
     // Images
     "png", "jpg", "jpeg", "gif", "webp", "ico", "svg", "bmp", "tiff", // Binary
-    "wasm", "so", "dll", "dylib", "exe", "bin", "o", "a", "lib", // Archives
+    "wasm", "so", "dll", "dylib", "exe", "bin", "o", "a", "lib", "pyc", "pyo", // Archives
     "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "tgz", // Documents
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", // Media
     "mp3", "mp4", "wav", "avi", "mov", "mkv", "flac", "ogg", // Fonts

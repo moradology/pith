@@ -38,6 +38,7 @@ pub struct Pith {
     languages: Option<Vec<Language>>,
     include_docs: bool,
     include_private: bool,
+    include_tests: bool,
     select: Vec<String>,
     encoding: Encoding,
     walk_options: WalkOptions,
@@ -51,6 +52,7 @@ impl Pith {
             languages: None,
             include_docs: false,
             include_private: true,
+            include_tests: false,
             select: Vec::new(),
             encoding: Encoding::default(),
             walk_options: WalkOptions::default(),
@@ -75,6 +77,13 @@ impl Pith {
     /// Include private items (default: true, capture all).
     pub fn include_private(mut self, include: bool) -> Self {
         self.include_private = include;
+        self
+    }
+
+    /// Include what only exists in test builds, as Rust `#[cfg(test)]` modules
+    /// (default: false). Test files are always included.
+    pub fn include_tests(mut self, include: bool) -> Self {
+        self.include_tests = include;
         self
     }
 
@@ -267,6 +276,7 @@ impl Pith {
                     let options = ExtractOptions {
                         include_docs: self.include_docs,
                         include_private: self.include_private,
+                        include_tests: self.include_tests,
                     };
                     loaded.codemap = Some(extract_codemap(path, &text, language, &options));
                 }
@@ -449,6 +459,7 @@ pub fn extract_languages(
         .languages(languages)
         .include_docs(options.include_docs)
         .include_private(options.include_private)
+        .include_tests(options.include_tests)
         .extract()
 }
 

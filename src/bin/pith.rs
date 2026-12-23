@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use pith::errors::{exit_code, PithError};
 use pith::filter::Language;
@@ -22,6 +22,22 @@ use serde::Serialize;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Which declarations to show.
+#[derive(Args)]
+struct ViewArgs {
+    /// Only show the public API, as seen from outside the project
+    #[arg(long)]
+    public: bool,
+
+    /// Include Rust code that only exists in test builds
+    #[arg(long)]
+    include_tests: bool,
+
+    /// Has no effect: private items are shown by default
+    #[arg(long, hide = true, conflicts_with = "public")]
+    include_private: bool,
 }
 
 #[derive(Subcommand)]
@@ -63,13 +79,16 @@ enum Commands {
         #[arg(long)]
         include_docs: bool,
 
-        /// Include private items
-        #[arg(long)]
-        include_private: bool,
+        #[command(flatten)]
+        view: ViewArgs,
 
         /// Token encoding for token summary
         #[arg(long, default_value = "cl100k")]
         encoding: EncodingArg,
+
+        /// Reduce detail until the output fits this many tokens, least important files first
+        #[arg(long, value_name = "TOKENS", conflicts_with = "json")]
+        budget: Option<usize>,
 
         /// Filter to specific language(s); typescript includes tsx, javascript includes jsx
         #[arg(long, value_delimiter = ',')]
@@ -90,9 +109,8 @@ enum Commands {
         #[arg(long)]
         include_docs: bool,
 
-        /// Include private items
-        #[arg(long)]
-        include_private: bool,
+        #[command(flatten)]
+        view: ViewArgs,
 
         /// Token encoding for token summary
         #[arg(long, default_value = "cl100k")]
@@ -215,19 +233,22 @@ fn run(command: Commands) -> Result<String, PithError> {
             path,
             json,
             include_docs,
-            include_private,
+            view,
             encoding,
+            budget,
             lang,
         } => {
             let result = Pith::new(&path)
                 .languages(&languages(lang))
                 .include_docs(include_docs)
-                .include_private(include_private)
+                .include_private(!view.public)
+                .include_tests(view.include_tests)
                 .encoding(encoding.into())
                 .count_lines(false)
                 .build()?;
             let options = OutputOptions {
-                public_only: !include_private,
+                public_only: view.public,
+                budget,
                 ..OutputOptions::codemap_only()
             };
             render(path, &result, options, json)
@@ -236,7 +257,7 @@ fn run(command: Commands) -> Result<String, PithError> {
             path,
             json,
             include_docs,
-            include_private,
+            view,
             encoding,
             select,
             budget,
@@ -245,12 +266,13 @@ fn run(command: Commands) -> Result<String, PithError> {
             let result = Pith::new(&path)
                 .languages(&languages(lang))
                 .include_docs(include_docs)
-                .include_private(include_private)
+                .include_private(!view.public)
+                .include_tests(view.include_tests)
                 .select(select)
                 .encoding(encoding.into())
                 .build()?;
             let options = OutputOptions {
-                public_only: !include_private,
+                public_only: view.public,
                 budget,
                 ..OutputOptions::full_context()
             };

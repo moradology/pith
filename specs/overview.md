@@ -62,16 +62,17 @@ Skipped files and unmatched patterns go to stderr.
 | `tree.rs` | filter | `FileNode`, box-drawing tree |
 | `walker.rs` | filter, tree | Directory traversal |
 | `codemap/` | filter | Extraction: `mod.rs`, `rust.rs`, `typescript.rs`, `javascript.rs`, `python.rs`, `go.rs` |
-| `render.rs` | codemap, filter, tree | Compact text for one codemap or the tree |
-| `budget.rs` | codemap, render, tokens | Choose the detail of each codemap |
-| `output.rs` | budget, codemap, render, tokens, tree | Assemble text or JSON |
+| `imports.rs` | codemap, filter | How the files of a project refer to each other |
+| `render.rs` | codemap, filter, imports, tree | Compact text for one codemap or the tree |
+| `budget.rs` | codemap, imports, render, tokens | Choose the detail of each codemap |
+| `output.rs` | budget, codemap, imports, render, tokens, tree | Assemble text or JSON |
 | `errors.rs` | codemap, filter, output, walker | `PithError`, exit codes |
 | `select.rs` | errors, tree, walker | `--select` patterns |
-| `builder.rs` | all of the above except budget and render | `Pith` builder |
+| `builder.rs` | all of the above except budget, imports and render | `Pith` builder |
 | `lib.rs` | | Re-exports |
 | `bin/pith.rs` | | CLI |
 
-`budget`, `render` and `select` are private modules.
+`budget`, `imports`, `render` and `select` are private modules.
 
 ## Key Types
 
@@ -79,7 +80,7 @@ Skipped files and unmatched patterns go to stderr.
 Represents a file, directory or symlink in the tree structure.
 
 ### Codemap (codemap/mod.rs)
-Extracted API surface of a source file: imports, declarations with signatures, visibility, line locations.
+What a source file declares: imports, declarations with signatures, visibility, line locations.
 
 ### Declaration (codemap/mod.rs)
 A single extracted item: function, struct, enum, trait, impl, type alias, const, interface, class or module.
@@ -128,7 +129,8 @@ println!("{}", result.format(&OutputOptions::full_context()));
 |--------|---------|-------------|
 | `languages` | all | Languages to extract |
 | `include_docs` | `false` | Extract doc comments |
-| `include_private` | `true` | Extract private items |
+| `include_private` | `true` | Extract private items. For the equivalent of `--public`, set it to `false` and `OutputOptions::public_only` to `true` |
+| `include_tests` | `false` | Extract Rust items under `cfg(test)` |
 | `select` | none | Files to include in full |
 | `encoding` | `Cl100kBase` | Encoding for token counts |
 | `include_hidden` | `false` | List hidden files |
@@ -137,7 +139,7 @@ println!("{}", result.format(&OutputOptions::full_context()));
 
 Finish with `build()`, `extract()` (codemaps only), `tree()` or `count_tokens()`.
 
-`result.total_tokens()` is the total `pith context` prints for the same options. Note that the builder includes private items by default and the CLI does not.
+`result.total_tokens()` is the total `pith context` prints for the same options.
 
 ## Output Modes
 

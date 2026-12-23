@@ -22,7 +22,8 @@ pub enum OutputError {
 
 use crate::budget;
 use crate::codemap::{Codemap, Declaration, Member, Visibility};
-use crate::render::{relative, render_compact_tree, Detail};
+use crate::imports::{relative, Project};
+use crate::render::{is_secondary_in, render_compact_tree, Detail};
 use crate::tokens::{Encoding, TokenCounter};
 use crate::tree::{format_number, FileNode, NodeKind};
 
@@ -64,7 +65,7 @@ impl Default for OutputOptions {
             include_codemaps: true,
             include_selected_files: false,
             include_summary: true,
-            public_only: true,
+            public_only: false,
             budget: None,
         }
     }
@@ -203,12 +204,17 @@ fn format_output_text(
     let codemap_label = tree.is_none().then_some(label.as_str());
 
     // The full source of a selected file says more than its codemap.
-    let codemaps: Vec<&Codemap> = codemaps
+    let all: Vec<&Codemap> = codemaps
         .iter()
-        .filter(|c| options.include_codemaps && !selected.contains(&c.path))
+        .filter(|_| options.include_codemaps)
         .collect();
+    let project = Project::new(&root, &all);
+    let mut codemaps = all;
+    codemaps.retain(|c| !selected.contains(&c.path));
+    // What a project is made of comes before its tests.
+    codemaps.sort_by_key(|c| is_secondary_in(&c.path, &root));
 
-    let blocks = budget::render_full(&codemaps, &root, options.public_only, counter);
+    let blocks = budget::render_full(&codemaps, &project, options.public_only, counter);
     let codemap_part = codemap_section(&codemaps, &blocks, &root, codemap_label, counter);
     let full = assemble(
         [&full_tree, &codemap_part, &selected_section],
@@ -219,39 +225,65 @@ fn format_output_text(
     let Some(budget) = options.budget.filter(|budget| full.tokens > *budget) else {
         return full.text;
     };
+    // Without a word on the budget it may just fit.
+    let unbudgeted = OutputOptions {
+        budget: None,
+        ..options.clone()
+    };
+    let sections = [&full_tree, &codemap_part, &selected_section];
+    let bare = assemble(sections, &unbudgeted, |_| String::new(), counter);
+    if bare.tokens <= budget {
+        return bare.text;
+    }
 
     // The tree may take a quarter of the room, and whatever codemaps leave.
-    let room = budget.saturating_sub(selected_section.tokens + SUMMARY_RESERVE);
     let cut_tree = |limit: usize| match tree {
         Some(tree) if full_tree.tokens > limit => {
             cut_tree_section(tree, &label, &selected, limit, &full_tree, counter)
         }
         _ => (full_tree.clone(), None),
     };
-    // Its legend is longest when a file is cut to names.
-    let cut = budget::Block {
+    // Files with nothing to show are listed whatever the budget, and the legend
+    // is longest when a file is cut to names.
+    let mut frame: Vec<budget::Block> = blocks
+        .iter()
+        .map(|block| budget::Block {
+            detail: block.detail.filter(|_| block.text.is_empty()),
+            ..budget::Block::default()
+        })
+        .collect();
+    frame.push(budget::Block {
         detail: Some(Detail::Names),
         ..budget::Block::default()
+    });
+    let frame = codemap_section(&codemaps, &frame, &root, codemap_label, counter).tokens;
+    let levels = budget::Levels::new(&codemaps, &blocks, &project, options.public_only, counter);
+
+    // How long the summary gets depends on what is cut. In a small budget it is
+    // worth trying to set less aside for it.
+    let reserves: &[usize] = if budget < SMALL_BUDGET {
+        &[45, 65, 90, SUMMARY_RESERVE]
+    } else {
+        &[SUMMARY_RESERVE]
     };
-    let frame = codemap_section(&codemaps, &[cut], &root, codemap_label, counter).tokens;
-    let limit = room.saturating_sub(cut_tree(room / 4).0.tokens + frame);
-    let blocks = budget::fit(
-        &codemaps,
-        blocks,
-        &root,
-        options.public_only,
-        limit,
-        counter,
-    );
-    let codemap_part = codemap_section(&codemaps, &blocks, &root, codemap_label, counter);
-    let (tree_part, tree_depth) = cut_tree(room.saturating_sub(codemap_part.tokens));
-    assemble(
-        [&tree_part, &codemap_part, &selected_section],
-        options,
-        |budget| budget_note(budget, &blocks, tree_depth),
-        counter,
-    )
-    .text
+    let mut output = Section::default();
+    for reserve in reserves {
+        let room = budget.saturating_sub(selected_section.tokens + reserve);
+        let limit = room.saturating_sub(cut_tree(room / 4).0.tokens + frame);
+        let blocks = levels.fit(limit);
+        let codemap_part = codemap_section(&codemaps, &blocks, &root, codemap_label, counter);
+        let (tree_part, tree_depth) = cut_tree(room.saturating_sub(codemap_part.tokens));
+        output = assemble(
+            [&tree_part, &codemap_part, &selected_section],
+            options,
+            |budget| budget_note(budget, &blocks, tree_depth),
+            counter,
+        );
+        if output.tokens <= budget {
+            break;
+        }
+    }
+    output.text
 }
 
 /// Put the sections together and add the summary.
@@ -275,6 +307,9 @@ fn assemble(
 
 /// Tokens set aside for the summary when fitting a budget.
 const SUMMARY_RESERVE: usize = 130;
+
+/// Below this many tokens, the summary takes a noticeable part of the budget.
+const SMALL_BUDGET: usize = 2_000;
 
 fn selected_section(files: &[SelectedFile], root: &Path, counter: &TokenCounter) -> Section {
     let mut section = Section::default();
@@ -375,8 +410,10 @@ fn codemap_section(
     }
     let mut opening = format!("<codemaps{}>\n", root_attribute.unwrap_or_default());
     opening.push_str("Signatures without bodies, after their source line ranges.");
-    if blocks.iter().any(|b| b.detail == Some(Detail::Names)) {
-        opening.push_str(" Files cut to fit the budget list only names.");
+    let by_name =
+        |b: &budget::Block| b.detail >= Some(Detail::Index) || b.text.contains("\nprivate: ");
+    if blocks.iter().any(by_name) {
+        opening.push_str(" `name:line` stands for an item shown only by name.");
     }
     opening.push_str("\n\n");
     section.push(&opening, counter);
@@ -393,7 +430,7 @@ fn codemap_section(
             .collect();
         if !empty.is_empty() {
             section.push(
-                &format!("No public declarations: {}\n\n", empty.join(", ")),
+                &format!("Nothing to show: {}\n\n", empty.join(", ")),
                 counter,
             );
         }
@@ -407,9 +444,10 @@ fn codemap_section(
 fn budget_note(budget: usize, blocks: &[budget::Block], tree_depth: Option<usize>) -> String {
     let count = |detail: Option<Detail>| blocks.iter().filter(|b| b.detail == detail).count();
     let mut cuts: Vec<String> = [
-        (Some(Detail::Signatures), "without imports and docs"),
-        (Some(Detail::Outline), "top-level declarations only"),
-        (Some(Detail::Names), "names only"),
+        (Some(Detail::Bare), "without imports and docs"),
+        (Some(Detail::Shared), "private items by name only"),
+        (Some(Detail::Index), "names only"),
+        (Some(Detail::Names), "shared names only"),
         (None, "no codemap"),
     ]
     .into_iter()
@@ -567,6 +605,8 @@ struct JsonDeclaration {
     #[serde(skip_serializing_if = "Option::is_none")]
     is_async: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    is_test: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     doc: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     fields: Vec<JsonField>,
@@ -586,6 +626,8 @@ struct JsonDeclaration {
 
 #[derive(Serialize, Clone)]
 struct JsonField {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cfg: Option<String>,
     name: String,
     #[serde(rename = "type")]
     ty: String,
@@ -865,8 +907,11 @@ fn declaration_to_json(decl: &Declaration, public_only: bool) -> JsonDeclaration
     };
 
     let kind = match decl {
-        Declaration::Function { is_async, .. } => {
+        Declaration::Function {
+            is_async, is_test, ..
+        } => {
             json.is_async = Some(*is_async);
+            json.is_test = Some(*is_test).filter(|is_test| *is_test);
             "function"
         }
         Declaration::Struct {
@@ -876,13 +921,14 @@ fn declaration_to_json(decl: &Declaration, public_only: bool) -> JsonDeclaration
                 .iter()
                 .filter(|f| !public_only || f.visibility == Visibility::Public)
                 .map(|f| JsonField {
+                    cfg: Some(f.cfg.clone()).filter(|cfg| !cfg.is_empty()),
                     name: f.name.clone(),
                     ty: f.ty.clone(),
                     visibility: f.visibility.to_string(),
                     doc: f.doc.clone(),
                 })
                 .collect();
-            json.implements.clone_from(implements);
+            json.implements = implements.iter().map(|i| i.name.clone()).collect();
             "struct"
         }
         Declaration::Enum {
@@ -891,7 +937,7 @@ fn declaration_to_json(decl: &Declaration, public_only: bool) -> JsonDeclaration
             ..
         } => {
             json.variants = variants.to_vec();
-            json.implements.clone_from(implements);
+            json.implements = implements.iter().map(|i| i.name.clone()).collect();
             "enum"
         }
         Declaration::Trait { members, .. } => {
@@ -937,7 +983,7 @@ mod tests {
         assert!(opts.include_codemaps);
         assert!(!opts.include_selected_files);
         assert!(opts.include_summary);
-        assert!(opts.public_only);
+        assert!(!opts.public_only);
     }
 
     #[test]
@@ -971,6 +1017,7 @@ mod tests {
                 visibility: Visibility::Public,
                 location: Location::single_line(1),
                 is_async: false,
+                is_test: false,
                 doc: None,
             }],
             parse_error: None,
@@ -1039,6 +1086,7 @@ mod tests {
                 visibility: Visibility::Public,
                 location: Location::single_line(1),
                 is_async: false,
+                is_test: false,
                 doc: None,
             }],
             parse_error: None,
@@ -1218,5 +1266,39 @@ mod tests {
         assert_eq!(v["children"][0]["kind"], "symlink");
         assert_eq!(v["children"][0]["target"], "m.mjs");
         assert_eq!(v["children"][1]["language"], "javascript");
+    }
+
+    #[test]
+    fn test_what_just_fits_is_not_cut() {
+        let code = "pub fn first(a: &str) -> usize {}\npub fn second(b: &str) -> usize {}\n";
+        let options = crate::codemap::ExtractOptions::default();
+        let map = crate::codemap::extract_codemap(
+            Path::new("a.rs"),
+            code,
+            crate::Language::Rust,
+            &options,
+        );
+        let run = |budget| {
+            let options = OutputOptions {
+                budget,
+                ..OutputOptions::codemap_only()
+            };
+            format_output(
+                None,
+                std::slice::from_ref(&map),
+                &[],
+                &options,
+                Encoding::default(),
+            )
+        };
+        let full = run(None);
+        let counter = TokenCounter::default();
+        assert_eq!(run(Some(counter.count(&full))), full);
+        // A little less costs detail, not the whole file.
+        let less = run(Some(counter.count(&full) - 1));
+        assert!(
+            less.contains("first:1") || less.contains("no codemap"),
+            "{less}"
+        );
     }
 }

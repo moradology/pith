@@ -95,11 +95,17 @@ Arguments:
 Options:
       --json                 Output as JSON
       --include-docs         Include doc comments
-      --include-private      Include private items
+      --public               Only show the public API, as seen from outside the project
+      --include-tests        Include Rust code that only exists in test builds
       --encoding <ENCODING>  Token encoding for token summary [default: cl100k] [possible values: cl100k, o200k]
+      --budget <TOKENS>      Reduce detail until the output fits this many tokens, least important files first
       --lang <LANG>          Filter to specific language(s); typescript includes tsx, javascript includes jsx [possible values: rust, typescript, tsx, javascript, jsx, python, go]
   -h, --help                 Print help
 ```
+
+Private items are shown by default, as the usual reader is about to work on the code. `--include-private`, which older versions needed for that, is still accepted without `--public` but has no effect. It used to add Rust items under `#[cfg(test)]` as well, which now takes `--include-tests`. With `--public`, `--include-tests` only adds public ones.
+
+`--budget` cannot be combined with `--json`. How it cuts is described in [output.md](output.md#fitting-a-budget).
 
 `--lang` takes a comma-separated list and can be repeated. `rs`, `ts`, `js` and `py` are accepted as aliases. `tsx` and `jsx` are narrower filters; there is no way to ask for `.ts` without `.tsx`.
 
@@ -112,8 +118,11 @@ pith codemap ./project
 # Rust only
 pith codemap ./project --lang rust
 
-# Include everything
-pith codemap ./project --include-docs --include-private
+# One file or directory, with docs
+pith codemap ./project/src/utils --include-docs
+
+# Only what other projects can use
+pith codemap ./project --public
 
 # JSON for programmatic use
 pith codemap ./project --json
@@ -130,25 +139,25 @@ imports: std, std::path
 
 ## src/lib.rs
 imports: std::collections, anyhow
-8-12  pub struct Config { pub name: String, pub timeout: Duration, .. }
+8-12  pub struct Config { pub name: String, pub timeout: Duration, cache: HashMap<String, Output> }
         impl Debug, Clone
 16-18   pub fn new() -> Self
+20-22   fn validate(&self) -> bool
 28-33 pub async fn process<T: Display>(config: &Config, data: T) -> Result<Output> where T: Clone + Send
-.. 1 private
 
 ## src/main.rs
-imports: project
-.. 1 private
+imports: project {process, Config}
+3-6 fn main()
 
 ## tests/integration.rs
-imports: project
+imports: project {Config}
 3-5 pub fn fixture() -> Config
-.. 1 private
+tests: test_new
 
 </codemaps>
 
 <token_summary>
-Total: 202 tokens (codemaps 182)
+Total: 222 tokens (codemaps 202)
 </token_summary>
 ```
 
@@ -165,7 +174,8 @@ Arguments:
 Options:
       --json                 Output as JSON
       --include-docs         Include doc comments
-      --include-private      Include private items
+      --public               Only show the public API, as seen from outside the project
+      --include-tests        Include Rust code that only exists in test builds
       --encoding <ENCODING>  Token encoding for token summary [default: cl100k] [possible values: cl100k, o200k]
       --select <PATTERN>     Include the full content of matching text files. Takes a path or a glob, relative to PATH or as displayed; `*` does not match `/`, `**` does, and a leading `!` excludes. Can be repeated
       --budget <TOKENS>      Reduce detail until the output fits this many tokens, least important files first
@@ -211,20 +221,20 @@ Signatures without bodies, after their source line ranges.
 
 ## src/lib.rs
 imports: std::collections, anyhow
-8-12  pub struct Config { pub name: String, pub timeout: Duration, .. }
+8-12  pub struct Config { pub name: String, pub timeout: Duration, cache: HashMap<String, Output> }
         impl Debug, Clone
 16-18   pub fn new() -> Self
+20-22   fn validate(&self) -> bool
 28-33 pub async fn process<T: Display>(config: &Config, data: T) -> Result<Output> where T: Clone + Send
-.. 1 private
 
 ## src/main.rs
-imports: project
-.. 1 private
+imports: project {process, Config}
+3-6 fn main()
 
 ## tests/integration.rs
-imports: project
+imports: project {Config}
 3-5 pub fn fixture() -> Config
-.. 1 private
+tests: test_new
 
 </codemaps>
 
@@ -242,7 +252,7 @@ pub fn read_file(path: &Path) -> io::Result<String> {
 </selected_files>
 
 <token_summary>
-Total: 309 tokens (file map 60, codemaps 147, selected files 72)
+Total: 329 tokens (file map 60, codemaps 167, selected files 72)
 </token_summary>
 ```
 
@@ -464,13 +474,16 @@ enum Commands {
         #[arg(long)]
         include_docs: bool,
 
-        /// Include private items
-        #[arg(long)]
-        include_private: bool,
+        #[command(flatten)]
+        view: ViewArgs,
 
         /// Token encoding for token summary
         #[arg(long, default_value = "cl100k")]
         encoding: EncodingArg,
+
+        /// Reduce detail until the output fits this many tokens, least important files first
+        #[arg(long, value_name = "TOKENS", conflicts_with = "json")]
+        budget: Option<usize>,
 
         /// Filter to specific language(s); typescript includes tsx, javascript includes jsx
         #[arg(long, value_delimiter = ',')]
@@ -491,9 +504,8 @@ enum Commands {
         #[arg(long)]
         include_docs: bool,
 
-        /// Include private items
-        #[arg(long)]
-        include_private: bool,
+        #[command(flatten)]
+        view: ViewArgs,
 
         /// Token encoding for token summary
         #[arg(long, default_value = "cl100k")]
@@ -568,6 +580,22 @@ enum EncodingArg {
     Cl100k,
     O200k,
 }
+
+/// Which declarations to show.
+#[derive(Args)]
+struct ViewArgs {
+    /// Only show the public API, as seen from outside the project
+    #[arg(long)]
+    public: bool,
+
+    /// Include Rust code that only exists in test builds
+    #[arg(long)]
+    include_tests: bool,
+
+    /// Has no effect: private items are shown by default
+    #[arg(long, hide = true, conflicts_with = "public")]
+    include_private: bool,
+}
 ```
 
 ## Error Output
@@ -626,7 +654,7 @@ pith tree . --no-metadata
 ### Get API Surface
 
 ```bash
-pith codemap . --lang rust,typescript
+pith codemap . --lang rust,typescript --public
 ```
 
 ### Full Context for LLM

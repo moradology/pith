@@ -371,17 +371,76 @@ fn cli_counts_private_declarations() {
     let code = "use std::fs;\nfn a() {}\nstruct B;\nimpl B { pub fn c() {} }\n";
     write_file(&dir.path().join("proj/src/a.rs"), code);
 
-    let codemap = pith(dir.path(), &["codemap", "proj"]);
+    let codemap = pith(dir.path(), &["codemap", "proj", "--public"]);
     let codemap = text(&codemap.stdout);
     assert!(
         codemap.contains("## src/a.rs\nimports: std\n.. 3 private\n"),
         "{codemap}"
     );
 
-    let json = pith(dir.path(), &["codemap", "proj", "--json"]);
+    let json = pith(dir.path(), &["codemap", "proj", "--json", "--public"]);
     let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(json["codemaps"][0]["hidden"], 3);
 
-    let all = pith(dir.path(), &["codemap", "proj", "--include-private"]);
+    let all = pith(dir.path(), &["codemap", "proj"]);
     assert!(!text(&all.stdout).contains(" private\n"));
+}
+
+#[test]
+fn cli_views() {
+    let dir = tempdir().unwrap();
+    let code =
+        "pub fn a() {}\npub(crate) fn b() {}\nfn c() {}\n#[cfg(test)]\nmod tests { fn d() {} }\n";
+    write_file(&dir.path().join("a.rs"), code);
+    let codemap = |flags: &[&str]| {
+        let output = pith(dir.path(), &[&["codemap", "."], flags].concat());
+        assert!(output.status.success(), "{flags:?}");
+        text(&output.stdout).to_string()
+    };
+
+    let default = codemap(&[]);
+    assert!(default.contains("2 pub(crate) fn b()\n3 fn c()\n"));
+    assert!(!default.contains("mod tests"), "{default}");
+    assert_eq!(codemap(&["--include-private"]), default);
+    assert!(codemap(&["--include-tests"]).contains("fn d()"));
+    let public = codemap(&["--public"]);
+    assert!(public.contains("1 pub fn a()\n.. 2 private\n"), "{public}");
+
+    let both = ["codemap", ".", "--public", "--include-private"];
+    assert_eq!(pith(dir.path(), &both).status.code(), Some(2));
+}
+
+#[test]
+fn cli_codemap_budget() {
+    let dir = tempdir().unwrap();
+    let code = (0..200)
+        .map(|i| format!("pub fn f{i}() {{}}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    write_file(&dir.path().join("a.rs"), &code);
+    for i in 0..30 {
+        write_file(&dir.path().join(format!("empty{i}.rs")), "\n");
+    }
+    for budget in [600, 1200, 1400] {
+        let output = pith(
+            dir.path(),
+            &["codemap", ".", "--budget", &budget.to_string()],
+        );
+        let output = text(&output.stdout).to_string();
+        assert!(pith::count_tokens(&output) <= budget, "{output}");
+        assert!(output.contains("Cut to fit"), "{output}");
+        assert!(output.contains("Nothing to show: empty0.rs"), "{output}");
+    }
+}
+
+#[test]
+fn cli_selected_files_still_count_as_the_project() {
+    let dir = tempdir().unwrap();
+    write_file(
+        &dir.path().join("main.py"),
+        "from store import Get\ndef run(): ...\n",
+    );
+    write_file(&dir.path().join("store.py"), "class Get: ...\n");
+    let output = pith(dir.path(), &["context", ".", "--select", "store.py"]);
+    assert!(text(&output.stdout).contains("imports: store {Get}"));
 }

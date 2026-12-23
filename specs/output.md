@@ -48,7 +48,7 @@ pub struct OutputOptions {
 | `include_codemaps` | `bool` | `true` | Include codemaps |
 | `include_selected_files` | `bool` | `false` | Include full file contents |
 | `include_summary` | `bool` | `true` | Include token summary |
-| `public_only` | `bool` | `true` | Only show public items |
+| `public_only` | `bool` | `false` | Only show public items, and say how many were left out. Set it whenever private items were not extracted |
 | `budget` | `Option<usize>` | `None` | Reduce detail until the text fits; ignored for JSON |
 
 Presets: `full_context()` (adds selected files), `codemap_only()` (codemaps and summary), `tree_only()`.
@@ -93,39 +93,44 @@ imports: std, std::path
 
 ## src/lib.rs
 imports: std::collections, anyhow
-8-12  pub struct Config { pub name: String, pub timeout: Duration, .. }
+8-12  pub struct Config { pub name: String, pub timeout: Duration, cache: HashMap<String, Output> }
         // Configuration for the processor
         impl Debug, Clone
 16-18   pub fn new() -> Self
           // Create a new config with defaults
+20-22   fn validate(&self) -> bool
 28-33 pub async fn process<T: Display>(config: &Config, data: T) -> Result<Output> where T: Clone + Send
         // Process data according to config
-.. 1 private
 
 ## tests/integration.rs
-imports: project
+imports: project {Config}
 3-5 pub fn fixture() -> Config
-.. 1 private
+tests: test_new
 
 </codemaps>
 ```
 
 Per file, in this order:
 
-1. `## path`, relative to the scan root, or as given if `PATH` is a single file. A budget adds ` (members omitted)` if it cost the file fields, variants, members or methods
+1. `## path`, relative to the scan root, or as given if `PATH` is a single file.
 2. `! message` if the file did not fully parse
-3. `imports:` with the sources imported from, each once
-4. Re-exports as written: imports starting with `export`, `module.exports` or `pub `
-5. Declarations. Lines of more than 1,000 bytes are cut and end in ` ...`
-6. In secondary files (see [Fitting a Budget](#fitting-a-budget)), `constants:` with the names of top-level constants, and `tests:` with those of top-level functions called `test_*` or `Test*`, instead of a line each. With docs included, documented ones keep their line
-7. `.. 3 private` with the number of declarations left out for being private, members included. Rust items that exist only under `cfg(test)` are not counted. Not in a list of names
+3. `imports:` with the sources imported from, each once, followed by the names taken from it if it belongs to the project: `crate::store {Get, Put}`. Paths are not resolved. Relative ones, `crate`, `self`, `super` and `@/` belong to the project, as do those that start with the name of a file or directory in the scan root or, up to the root of the git repository, beside it or its parents, or of a package (a directory with a `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod`) one level below those. For `@scope/name`, either part may be that name. In Python, modules within a package do not count, as an absolute import cannot start with them: `io/rasterio.py` does not make `rasterio` part of the project. Sources from the project come first and are never cut, the others only after 1,000 bytes. With `--public`, only the sources are listed
+4. Re-exports as written: imports starting with `export`, `module.exports` or `pub `, after any attributes, and without `--public` those for other files, such as `pub(crate) use`
+5. Declarations. Their lines of more than 1,000 bytes are cut and end in ` ...`
+6. In secondary files (see [Fitting a Budget](#fitting-a-budget)), `constants:` with the names of top-level constants that are not private, and `tests:` with those of top-level test functions, instead of a line each. With docs included, documented ones keep their line. Elsewhere, Rust tests are marked: `#[test] fn a()`
+7. `private:` with the `name:line` of private items without a line of their own. That is all of them in secondary files, and otherwise only due to a budget
+8. `.. 3 private` with the number of declarations left out by `--public`, members included. Rust items that exist only under `cfg(test)` are not counted without `--include-tests`. A list of names ends in `+3 private` instead. Before that, `+2 re-exports` counts the names passed on, if they are not listed
 
-The root is in the `<file_map>` tag. Without a tree, it is in this section's: `<codemaps root="project">`. If a budget reduced any file to names, the legend adds `Files cut to fit the budget list only names.`
+Traits implemented by hand have the line of their `impl`: `impl Debug, Drop:40`. Secondary files come after all others.
 
-A file with nothing to show, or with nothing but imports, has no block, nor has a secondary file that is private throughout, and is visible in the tree. Without a tree, such files are listed at the end:
+A private `mod name;` is not shown, as the file it stands for has a block of its own.
+
+The root is in the `<file_map>` tag. Without a tree, it is in this section's: `<codemaps root="project">`. If any item is shown only by name, the legend adds `` `name:line` stands for an item shown only by name. ``
+
+A file with nothing to show, or with nothing but imports, has no block, nor has, with `--public`, a secondary file that is private throughout, and is visible in the tree. Without a tree, such files are listed at the end:
 
 ```
-No public declarations: empty.rs
+Nothing to show: empty.rs
 ```
 
 **Selected files have no codemap here**, since their source says more.
@@ -151,7 +156,7 @@ Contents are verbatim, neither escaped nor cut. A newline is added if the file d
 
 ```
 <token_summary>
-Total: 373 tokens (file map 60, codemaps 196, selected files 87)
+Total: 388 tokens (file map 60, codemaps 211, selected files 87)
 </token_summary>
 ```
 
@@ -159,12 +164,12 @@ The total is the exact count of the whole output, this section included. Empty s
 
 ```
 <token_summary>
-Total: 143 tokens (file map 34, codemaps 57)
-Cut to fit 230 tokens: 3 files names only; 1 file no codemap; tree cut at depth 1
+Total: 219 tokens (file map 34, codemaps 140)
+Cut to fit 230 tokens: 1 file names only; tree cut at depth 1
 </token_summary>
 ```
 
-A file counts under the least detail that shows the same text, so one that lost nothing is not mentioned. Or the line says that nothing was cut:
+A file counts under the most detail that shows the same text, so one that lost nothing is not mentioned. The labels are `without imports and docs` (`Bare` below), `private items by name only` (`Shared`), `names only` (`Index`), `shared names only` (`Names`) and `no codemap`. Or the line says that nothing was cut:
 
 ```
 Budget: 5,000 tokens, nothing cut
@@ -178,51 +183,48 @@ Over budget: selected files and the top of the tree are never cut
 
 ## Fitting a Budget
 
-If the whole output fits, nothing is cut. Otherwise:
+If the whole output fits, nothing is cut. If it fits only without the line that says so, that line is left out. Otherwise:
 
-1. **Selected files** are included in full. They and 130 tokens for the summary are taken off the budget first.
-2. **The tree** gets up to a quarter of what is left. If it needs more, it is cut at the greatest depth that fits. The top level is always shown.
+1. **Selected files** are included in full. They and 130 tokens for the summary are taken off the budget first. Below a budget of 2,000 tokens, 45, 65 and 90 are tried before that.
+2. **The tree** gets up to a quarter of what is left. If it needs more, it is cut at the greatest depth that fits. The top level is always shown. A cut tree has no license files below the top level.
 3. **Codemaps** get the rest, and if they leave room, the tree is cut again with that added.
 
-Codemaps are rendered at one of four levels of detail:
+Codemaps are rendered at one of five levels of detail:
 
 | Detail | Shows |
 |--------|-------|
 | Full | Everything that was extracted |
-| Signatures | No imports or docs |
-| Outline | Top-level declarations only, without fields, variants or members |
-| Names | Names of top-level declarations on one line |
+| Bare | No imports or docs |
+| Shared | Private items only as `name:line` |
+| Index | All items as `name:line`, with methods after their type and re-exports at the end: `Store:12 {get:20, put:31}, exports: crate::x {A}`. Private ones follow on a line of their own: `private: helper:40` |
+| Names | `name:line` of top-level items that other files can use, with the number of re-exports and private items. Without such items, the re-exports or private items themselves |
 
 All start left out, and are raised step by step while there is room:
 
 | Step | Primary files | Secondary files |
 |------|---------------|-----------------|
 | 1 | Names | left out |
-| 2 | Outline | left out |
-| 3 | Signatures | left out |
-| 4 | Signatures | Names |
-| 5 | Signatures | Outline |
-| 6 | Full | Outline |
-| 7 | Full | Full |
+| 2 | Index | left out |
+| 3 | Shared | left out |
+| 4 | Shared | Names |
+| 5 | Bare | Names |
+| 6 | Bare | Index |
+| 7 | Full | Shared |
+| 8 | Full | Full |
 
-Within a step, files that many others import come first, and among similar ones those closest to the root. Imports are not resolved: an import counts for the files named like its last part, and if there are several, for those closest to the importing file. Entry points such as `lib.rs`, `index.ts` and `__init__.py` get a small head start, as their own package rarely imports them.
+Within a step, files that many others import come first, as do large ones, 200 lines counting as much as one import, and among similar ones those closest to the root. Imports are not resolved: an import counts for the files named like its last part or, in Rust and Python, like a name it takes (`from . import models`), and if there are several, for those closest to the importing file. Entry points such as `lib.rs`, `index.ts` and `__init__.py` get a small head start, as their own package rarely imports them.
 
-A file that does not fit is passed over. If a primary file was passed over for lack of room, secondary files are not raised in that step. The steps run twice: first no codemap may take more than a quarter of the room, so that one huge file does not crowd out the rest, then that limit is lifted.
+A file that does not fit is passed over. If a primary file was passed over, secondary files are not raised in that step. The steps run three times: first no codemap may take more than a quarter of the room, so that one huge file does not crowd out the rest, then that limit is lifted, and at last secondary files may use what no primary file can. Before all that, Names may take up to half of the room, so that a large main file is not missing while others gain detail.
 
 Secondary files are those below a directory named `test`, `tests`, `__tests__`, `spec`, `testdata`, `fixtures`, `example`, `examples`, `bench`, `benches`, `benchmarks`, `scripts` or `vendor`, and those named like `test.*`, `tests.*`, `test_*`, `*_test.*`, `*_tests.*`, `*.test.*`, `*.spec.*` or `conftest.*`. Only the path below the scan root counts, and a single file given as `PATH` is always primary.
 
-At `Outline`, members of inline modules are still shown, as modules only group declarations. At `Names`, each name is listed once, without modules that have no inline content. A type from another file that gets methods here shows as `impl Name`. A codemap looks like this:
-
-```
-## tests/integration.rs
-fixture
-```
+Items with a non-public visibility other than `private` and `protected`, such as `pub(crate)`, count as usable by other files. A type is followed by the traits of the project it implements: `Cache:8 impl Evict:60`. A type from another file that gets methods here shows as `impl Name:3 {method:5}`. With `--public`, only public items take part at every level.
 
 ## JSON Format
 
 ### Full Output Structure
 
-`pith context project --json --include-docs --select src/main.rs`, shortened:
+`pith context project --json --include-docs --public --select src/main.rs`, shortened:
 
 ```json
 {
@@ -336,14 +338,14 @@ Fields without a value are left out, as are empty lists other than `imports` and
 
 **Codemaps:**
 - `parse_error` is present if the file did not fully parse
-- `hidden` is present if private declarations were left out
+- `hidden` is present if `--public` left declarations out
 - Selected files keep their codemap, unlike in text
 
 **Declarations:** `kind`, `name`, `signature`, `visibility` and `location` are always present.
 
 | `kind` | Further fields |
 |--------|----------------|
-| `function` | `is_async` |
+| `function` | `is_async`, `is_test` if it is one |
 | `struct` | `fields`, `methods`, `implements` |
 | `enum` | `variants`, `methods`, `implements` |
 | `trait`, `interface` | `members`, each with `signature` and `doc` |
@@ -351,7 +353,7 @@ Fields without a value are left out, as are empty lists other than `imports` and
 | `type_alias` | `target` |
 | `const` | `type`, if declared |
 
-`visibility` is `pub`, `private`, `pub(crate)` or `protected`.
+`visibility` is `pub`, `private`, `pub(crate)`, `pub(super)`, `pub(in path)` or `protected`.
 
 **Summary:** Token counts are those of the JSON text itself. `file_breakdown` has the tokens a file contributes to it: its codemap plus, if selected, its content. `selected_files[].tokens` counts the file's content alone.
 
@@ -507,19 +509,19 @@ imports: std, std::path
 
 ## src/lib.rs
 imports: std::collections, anyhow
-8-12  pub struct Config { pub name: String, pub timeout: Duration, .. }
+8-12  pub struct Config { pub name: String, pub timeout: Duration, cache: HashMap<String, Output> }
         // Configuration for the processor
         impl Debug, Clone
 16-18   pub fn new() -> Self
           // Create a new config with defaults
+20-22   fn validate(&self) -> bool
 28-33 pub async fn process<T: Display>(config: &Config, data: T) -> Result<Output> where T: Clone + Send
         // Process data according to config
-.. 1 private
 
 ## tests/integration.rs
-imports: project
+imports: project {Config}
 3-5 pub fn fixture() -> Config
-.. 1 private
+tests: test_new
 
 </codemaps>
 
@@ -541,7 +543,7 @@ edition = "2021"
 </selected_files>
 
 <token_summary>
-Total: 373 tokens (file map 60, codemaps 196, selected files 87)
+Total: 388 tokens (file map 60, codemaps 211, selected files 87)
 </token_summary>
 ```
 

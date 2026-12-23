@@ -30,6 +30,24 @@ pub fn extract(
     language: Language,
     options: &ExtractOptions,
 ) -> Result<Extraction, String> {
+    extract_file(content, language, options, false)
+}
+
+/// Extract from a declaration file (`.d.ts`), which exports everything unless it
+/// has an export list or assignment.
+pub fn extract_declaration_file(
+    content: &str,
+    options: &ExtractOptions,
+) -> Result<Extraction, String> {
+    extract_file(content, Language::TypeScript, options, true)
+}
+
+fn extract_file(
+    content: &str,
+    language: Language,
+    options: &ExtractOptions,
+    is_declaration_file: bool,
+) -> Result<Extraction, String> {
     let extract_fn = |parser: &mut Parser| {
         let tree = parse(parser, content).ok_or_else(|| "failed to parse".to_string())?;
         let root = tree.root_node();
@@ -38,10 +56,20 @@ pub fn extract(
             content,
             options,
             exported_names: HashSet::new(),
+            wrapped_names: HashSet::new(),
+            is_module: false,
             imports: Vec::new(),
             hidden: Cell::new(0),
         };
         extractor.collect_exported_names(root);
+        if is_declaration_file {
+            extractor.is_module = root.children(&mut root.walk()).any(|statement| {
+                statement.kind() == "export_statement"
+                    && ["export_clause", "="]
+                        .iter()
+                        .any(|kind| find_child_by_kind(statement, kind).is_some())
+            });
+        }
 
         let mut declarations = Vec::new();
         extractor.visit_scope(root, Scope::File, &mut declarations);
@@ -279,6 +307,12 @@ struct Extractor<'a> {
     options: &'a ExtractOptions,
     /// Top-level names exported by a separate statement (`export { a }`).
     exported_names: HashSet<String>,
+    /// Top-level names that an exported value wraps (`memo(a)`). They count as
+    /// exported if they are functions or classes, not if they are mere options.
+    wrapped_names: HashSet<String>,
+    /// Whether the file has imports or exports. Otherwise it is a script, whose
+    /// declarations are global.
+    is_module: bool,
     imports: Vec<Import>,
     /// Private declarations left out so far.
     hidden: Cell<usize>,
@@ -291,6 +325,7 @@ impl Extractor<'_> {
 
     fn collect_exported_names(&mut self, root: Node) {
         for statement in root.children(&mut root.walk()) {
+            self.is_module |= matches!(statement.kind(), "import_statement" | "export_statement");
             match statement.kind() {
                 "export_statement" if statement.child_by_field_name("source").is_none() => {
                     if let Some(clause) = find_child_by_kind(statement, "export_clause") {
@@ -300,6 +335,9 @@ impl Extractor<'_> {
                     if let Some(value) = export_value(statement) {
                         self.collect_value_name(value);
                     }
+                    if let Some(declaration) = statement.child_by_field_name("declaration") {
+                        self.collect_declared_names(declaration);
+                    }
                 }
                 "expression_statement" => {
                     let Some(assignment) = find_child_by_kind(statement, "assignment_expression")
@@ -307,10 +345,53 @@ impl Extractor<'_> {
                         continue;
                     };
                     let (targets, value) = assignment_parts(assignment);
-                    if let (true, Some(value)) = (self.any_cjs_exports(&targets), value) {
+                    let is_export = self.any_cjs_exports(&targets);
+                    self.is_module |= is_export;
+                    if let (true, Some(value)) = (is_export, value) {
                         self.collect_value_name(value);
                     }
                 }
+                _ => {}
+            }
+        }
+    }
+
+    /// Record what `export <declaration>` declares.
+    fn collect_declared_names(&mut self, declaration: Node) {
+        self.exported_names.extend(self.name_of(declaration));
+        let declarators: Vec<Node> = declaration
+            .named_children(&mut declaration.walk())
+            .filter(|c| c.kind() == "variable_declarator")
+            .collect();
+        for declarator in declarators {
+            if let Some(binding) = declarator.child_by_field_name("name") {
+                let mut names = Vec::new();
+                self.bound_names(binding, &mut names);
+                self.exported_names.extend(names);
+            }
+            // `export const Button = memo(Plain)`
+            let value = declarator.child_by_field_name("value");
+            if let Some(value) = value.map(unwrap_expression) {
+                if value.kind() == "call_expression" {
+                    self.collect_wrapped_names(value);
+                }
+            }
+        }
+    }
+
+    /// Record what is passed to a call whose result is exported. Whoever uses
+    /// `memo(forwardRef(Button))` needs to know `Button`.
+    fn collect_wrapped_names(&mut self, call: Node) {
+        let Some(arguments) = call.child_by_field_name("arguments") else {
+            return;
+        };
+        for argument in arguments.named_children(&mut arguments.walk()) {
+            let argument = unwrap_expression(argument);
+            match argument.kind() {
+                "identifier" => {
+                    self.wrapped_names.insert(self.text(argument));
+                }
+                "call_expression" => self.collect_wrapped_names(argument),
                 _ => {}
             }
         }
@@ -323,6 +404,9 @@ impl Extractor<'_> {
             "identifier" => {
                 self.exported_names.insert(self.text(value));
             }
+            "call_expression" => self.collect_wrapped_names(value),
+            // `module.exports = class Server {}`
+            "class" | "function_expression" => self.exported_names.extend(self.name_of(value)),
             "object" => {
                 for property in value.named_children(&mut value.walk()) {
                     let name = match property.kind() {
@@ -349,9 +433,32 @@ impl Extractor<'_> {
                 prefix: String::new(),
                 scope,
             };
+            let before = out.len();
             self.visit_statement(child, &context, out);
+            // Variables and assignments see to it themselves. The grammar has
+            // `namespace` as an expression.
+            let is_namespace = child.kind() == "expression_statement"
+                && find_child_by_kind(child, "internal_module").is_some();
+            let is_plain = is_namespace
+                || !matches!(
+                    child.kind(),
+                    "export_statement"
+                        | "ambient_declaration"
+                        | "lexical_declaration"
+                        | "variable_declaration"
+                        | "expression_statement"
+                );
+            if scope == Scope::File && self.is_module && is_plain {
+                for declaration in &mut out[before..] {
+                    let name = declaration.name();
+                    if !self.exported_names.contains(name) && !self.wrapped_names.contains(name) {
+                        declaration.set_visibility(Visibility::Private);
+                    }
+                }
+            }
         }
-        if scope == Scope::File {
+        // Where private items are shown, they need no revealing.
+        if scope == Scope::File && !self.options.include_private {
             reveal_typeof_operands(out);
         }
         self.retain_requested(out);
@@ -597,12 +704,11 @@ impl Extractor<'_> {
             self.bound_names(binding, &mut names);
             let is_exported = names.iter().any(|n| self.exported_names.contains(n))
                 || value.is_some_and(|v| self.any_cjs_exports(&assignment_parts(v).0));
-            // Functions are listed even when internal to the file, like
-            // `function` declarations; other variables only when exported.
+            // The functions of a script are global, unlike those of a module.
+            let is_wrapped = names.iter().any(|n| self.wrapped_names.contains(n));
+            let is_global = (!self.is_module || is_wrapped) && value.is_some_and(is_callable);
             let visibility = match context.scope {
-                Scope::File
-                    if !context.is_visible() && !is_exported && !value.is_some_and(is_callable) =>
-                {
+                Scope::File if !context.is_visible() && !is_exported && !is_global => {
                     Visibility::Private
                 }
                 _ => own_context.visibility(),
@@ -678,7 +784,14 @@ impl Extractor<'_> {
                 .filter(|_| is_export)
                 .unwrap_or_else(|| one_line(*target, self.content)),
         };
-        out.push(self.valued(&lead, value, name, None, Visibility::Public, context));
+        // `App.displayName = ..` belongs to `App`.
+        let owner = name.split('.').next().unwrap_or(&name);
+        let visibility = if is_export || !self.is_module || self.exported_names.contains(owner) {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        };
+        out.push(self.valued(&lead, value, name, None, visibility, context));
     }
 
     // ------------------------------------------------------------------
@@ -714,6 +827,7 @@ impl Extractor<'_> {
                 visibility,
                 location: context.location,
                 is_async: is_async(inner),
+                is_test: false,
                 doc: self.doc(context.anchor),
             };
         }
@@ -749,6 +863,7 @@ impl Extractor<'_> {
             visibility: context.visibility(),
             location: context.location,
             is_async: is_async(node),
+            is_test: false,
             doc: self.doc(context.anchor),
         })
     }
@@ -808,6 +923,7 @@ impl Extractor<'_> {
                     visibility,
                     location: location(node),
                     is_async: is_async(node),
+                    is_test: false,
                     doc: self.doc(node),
                 })
             }
@@ -1828,6 +1944,7 @@ import * as utils from './utils';
 
         let opts = ExtractOptions {
             include_private: true,
+            include_tests: true,
             ..Default::default()
         };
         let (_, decls) = extract(code, Language::TypeScript, &opts)
@@ -1845,6 +1962,7 @@ import * as utils from './utils';
         let options = ExtractOptions {
             include_docs: true,
             include_private,
+            include_tests: include_private,
         };
         extract(code, language, &options).unwrap()
     }
@@ -1896,7 +2014,7 @@ type NoSemicolons = {
                 "type NoSemicolons = { a: string; b: { c: 1 } }",
             ]
         );
-        let extraction = run(code, Language::TypeScript, false);
+        let extraction = run(code, Language::TypeScript, true);
         match &extraction.declarations[1] {
             Declaration::TypeAlias { name, target, .. } => {
                 assert_eq!(name, "Opt");
@@ -2104,7 +2222,7 @@ export default Main;";
             .iter()
             .map(|d| d.name().to_string())
             .collect();
-        assert_eq!(names, ["listed", "Main", "helper"]);
+        assert_eq!(names, ["listed", "Main"]);
         assert_eq!(headers(code).len(), 4);
     }
 
@@ -2276,9 +2394,10 @@ Foo.displayName = 'x';";
                 ("bar", "exports.bar = async (y) => ..."),
                 ("K", "exports.K = 3"),
                 ("Server", "module.exports = exports = class Server"),
-                ("Foo.prototype.run", "Foo.prototype.run = function (n)"),
             ]
         );
+        // LIMIT and PRIVATE are one statement; `Foo` is not exported.
+        assert_eq!(extraction.hidden, 2);
     }
 
     #[test]
@@ -2353,14 +2472,14 @@ namespace A.B { export const x = 1 }";
                 "namespace A.B"
             ]
         );
-        let declarations = run(code, Language::TypeScript, false).declarations;
+        let declarations = run(code, Language::TypeScript, true).declarations;
         match &declarations[0] {
             Declaration::Enum { variants, .. } => {
                 assert_eq!(variants.to_vec(), ["Red = 'r'", "Green = 1 << 2", "'x-y'"]);
             }
             other => panic!("expected enum, got {other:?}"),
         }
-        assert_eq!(declarations[1].children().len(), 1);
+        assert_eq!(declarations[1].children().len(), 2);
         assert_eq!(declarations[1].children()[0].name(), "f");
         assert_eq!(declarations[2].name(), "A.B");
     }
@@ -2725,9 +2844,9 @@ export class C {
   over(a: any): void {}
 }
 export namespace N { export function f(): void {} class Inner { m() {} private n() {} } }";
-        // a, b, `p, q`, x, y, #z, and Inner with m and n.
+        // a, b, `p, q`, run, x, y, #z, and Inner with m and n.
         let extraction = run(code, Language::TypeScript, false);
-        assert_eq!(extraction.hidden, 9);
+        assert_eq!(extraction.hidden, 10);
         let all = run(code, Language::TypeScript, true);
         assert_eq!(all.hidden, 0);
         let count = |e: &Extraction| -> usize { super::super::declaration_count(&e.declarations) };
@@ -2743,7 +2862,7 @@ const { theme, unrelated } = load();
 const used = 3;
 const table = {};
 export type Row = v.InferOutput<typeof RowSchema>;
-interface I { key: keyof typeof derived; }
+export interface I { key: keyof typeof derived; }
 export class C { m(t: typeof theme.colors): void { let x: typeof used; } private n: typeof used; }
 export namespace N { export function f(t: typeof table): void }
 export const isNode = typeof used2 === 'x';";
@@ -2817,5 +2936,51 @@ export function f(x: number): void {}";
             docs("/** Bar. */\nexport interface Bar {}"),
             [Some("Bar.".to_string())]
         );
+    }
+
+    #[test]
+    fn test_only_exports_of_a_module_are_public() {
+        let names = |code: &str| -> Vec<String> {
+            let declarations = run(code, Language::TypeScript, false).declarations;
+            declarations.iter().map(|d| d.name().to_string()).collect()
+        };
+        let rest = "function f() {}\nclass C {}\ninterface I {}\ntype T = 1;\nenum E { A }\n\
+                    const g = () => 1;\n";
+        // A script has no exports: what it declares is global.
+        assert_eq!(names(rest), ["f", "C", "I", "T", "E", "g"]);
+        assert_eq!(names(&format!("import 'x';\n{rest}")), [""; 0]);
+        let listed = format!("{rest}export {{ f, T as U }};\nexport default memo(C);\n");
+        assert_eq!(names(&listed), ["f", "C", "T", "default"]);
+        assert_eq!(names(&format!("{rest}module.exports = {{ g }};\n")), ["g"]);
+    }
+
+    #[test]
+    fn test_parts_of_exports_are_public() {
+        let public = |code: &str| -> Vec<String> {
+            let declarations = run(code, Language::Tsx, false).declarations;
+            declarations.iter().map(|d| d.name().to_string()).collect()
+        };
+        let assigned = "export default function Page() {}\nPage.load = async () => {};\n\
+                        export const Menu = () => 1;\nMenu.Item = function () {};\n\
+                        function Own() {}\nOwn.x = function () {};\n";
+        assert_eq!(public(assigned), ["Page", "Page.load", "Menu", "Menu.Item"]);
+        let wrapped = "const options = 1;\nfunction Button() {}\nclass App {}\n\
+                       export const A = memo(forwardRef(Button), options);\n\
+                       export default connect(state)(App as any);\n";
+        assert_eq!(public(wrapped), ["Button", "App", "A", "default"]);
+        let namespace = "export const z = 1;\nnamespace Inner { export function f() {} }\n";
+        assert_eq!(public(namespace), ["z"]);
+    }
+
+    #[test]
+    fn test_declaration_files_export_everything() {
+        let rest = "interface Inner { b: string }\nexport function f(o: Inner): void;\n";
+        let options = ExtractOptions::default();
+        let count = |code: &str| {
+            let extraction = extract_declaration_file(code, &options).unwrap();
+            extraction.declarations.len()
+        };
+        assert_eq!(count(rest), 2);
+        assert_eq!(count(&format!("{rest}export {{}};\n")), 1);
     }
 }

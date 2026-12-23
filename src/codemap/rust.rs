@@ -12,7 +12,8 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::{
     find_child_by_kind, one_line, one_line_range, remove_private, syntax_error, with_rust_parser,
-    Declaration, ExtractOptions, Extraction, Field, Import, Location, Member, Visibility,
+    Declaration, ExtractOptions, Extraction, Field, Implementation, Import, Location, Member,
+    Visibility,
 };
 
 /// Longest initializer, in characters, that is shown instead of `...`.
@@ -36,7 +37,11 @@ pub fn extract(content: &str, options: &ExtractOptions) -> Result<Extraction, St
         let mut extractor = Extractor::new(content, options);
         extractor.index(root, 0);
         extractor.resolve_impls();
-        let mut declarations = extractor.declarations(root);
+        let is_shown = options.include_tests || !extractor.is_inner_test_only(root);
+        let mut declarations = Vec::new();
+        if is_shown {
+            declarations = extractor.declarations(root);
+        }
         let hidden = if options.include_private {
             0
         } else {
@@ -44,12 +49,42 @@ pub fn extract(content: &str, options: &ExtractOptions) -> Result<Extraction, St
         };
 
         Ok(Extraction {
-            imports: extractor.imports(root),
+            imports: if is_shown {
+                extractor.imports(root)
+            } else {
+                Vec::new()
+            },
             declarations,
             parse_error: declaration_error(root),
             hidden,
         })
     })?
+}
+
+/// Attributes that make a function a test or benchmark, without their path.
+const TEST_ATTRIBUTES: [&str; 9] = [
+    "test",
+    "rstest",
+    "test_case",
+    "test_matrix",
+    "proptest",
+    "quickcheck",
+    "wasm_bindgen_test",
+    "bench",
+    "library_benchmark",
+];
+
+/// Split at the commas that are not within parentheses.
+fn split_arguments(text: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0_usize;
+    text.split(move |c| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
 }
 
 /// Parse `content`, working around valid syntax that the grammar rejects.
@@ -273,7 +308,7 @@ struct TypeDef<'t> {
     /// Bounds on its generic parameters, e.g. `T: Clone`.
     bounds: HashSet<String>,
     methods: Vec<Declaration>,
-    implements: Vec<String>,
+    implements: Vec<Implementation>,
 }
 
 struct Extractor<'a, 't> {
@@ -470,6 +505,23 @@ impl<'a, 't> Extractor<'a, 't> {
 
     /// Whether the item only exists in test builds.
     fn is_test_only(&self, item: &Item) -> bool {
+        let mut attributes = self.attributes(item, "cfg");
+        let body = item.node.child_by_field_name("body");
+        attributes.any(|a| self.requires_test(a))
+            || (item.node.kind() == "mod_item" && body.is_some_and(|b| self.is_inner_test_only(b)))
+    }
+
+    /// Whether a file or module starts with `#![cfg(test)]`.
+    fn is_inner_test_only(&self, body: Node) -> bool {
+        body.named_children(&mut body.walk())
+            .filter(|child| child.kind() == "inner_attribute_item")
+            .filter_map(|child| find_child_by_kind(child, "attribute"))
+            .filter(|a| a.named_child(0).is_some_and(|path| self.raw(path) == "cfg"))
+            .any(|a| self.requires_test(a))
+    }
+
+    /// Whether a `cfg` attribute can only hold in test builds.
+    fn requires_test(&self, cfg: Node) -> bool {
         fn requires_test(tokens: Node, content: &str) -> bool {
             let children: Vec<_> = tokens.named_children(&mut tokens.walk()).collect();
             children.iter().enumerate().any(|(i, child)| {
@@ -482,9 +534,32 @@ impl<'a, 't> Extractor<'a, 't> {
                 }
             })
         }
-        self.attributes(item, "cfg")
-            .filter_map(|a| a.child_by_field_name("arguments"))
-            .any(|args| requires_test(args, self.content))
+        cfg.child_by_field_name("arguments")
+            .is_some_and(|args| requires_test(args, self.content))
+    }
+
+    /// Whether a function is marked as a test, as by `#[test]`, `#[tokio::test]`
+    /// or `#[cfg_attr(not(miri), test)]`.
+    fn is_test(&self, item: &Item) -> bool {
+        let marks_test = |attribute: &str| {
+            let path = attribute.split('(').next().unwrap_or_default();
+            let name = path.rsplit("::").next().unwrap_or_default().trim();
+            TEST_ATTRIBUTES.contains(&name.trim_start_matches("r#"))
+        };
+        item.attributes
+            .iter()
+            .filter_map(|a| find_child_by_kind(*a, "attribute"))
+            .any(|attribute| {
+                let text = self.raw(attribute);
+                let conditional = text
+                    .strip_prefix("cfg_attr")
+                    .and_then(|rest| rest.trim().strip_prefix('(')?.strip_suffix(')'));
+                match conditional {
+                    // The first argument is the condition.
+                    Some(arguments) => split_arguments(arguments).skip(1).any(marks_test),
+                    None => marks_test(text),
+                }
+            })
     }
 
     fn derives(&self, item: &Item) -> Vec<String> {
@@ -568,7 +643,11 @@ impl<'a, 't> Extractor<'a, 't> {
                         is_public: visibility(item.node) == Visibility::Public,
                         bounds: self.bounds(item.node),
                         methods: Vec::new(),
-                        implements: self.derives(&item),
+                        implements: self
+                            .derives(&item)
+                            .into_iter()
+                            .map(|name| Implementation { name, line: None })
+                            .collect(),
                     });
                     self.type_ids.insert(item.node.id(), id);
                     self.scopes[scope].types.entry(name).or_default().push(id);
@@ -767,8 +846,11 @@ impl<'a, 't> Extractor<'a, 't> {
         };
         for id in owners {
             let implements = &mut self.types[id].implements;
-            if !implements.contains(&name) {
-                implements.push(name.clone());
+            if !implements.iter().any(|i| i.name == name) {
+                implements.push(Implementation {
+                    name: name.clone(),
+                    line: Some(location(item.node).start_line),
+                });
             }
         }
     }
@@ -836,7 +918,7 @@ impl<'a, 't> Extractor<'a, 't> {
 
     /// Whether the item is test code, which is not part of the public API.
     fn is_excluded(&self, item: &Item) -> bool {
-        !self.options.include_private && self.is_test_only(item)
+        !self.options.include_tests && self.is_test_only(item)
     }
 
     /// Declarations in a module, extern block or impl body, in source order,
@@ -876,6 +958,7 @@ impl<'a, 't> Extractor<'a, 't> {
             visibility: visibility(item.node),
             location: location(item.node),
             is_async,
+            is_test: self.is_test(item),
             doc: self.doc(item),
         })
     }
@@ -894,7 +977,11 @@ impl<'a, 't> Extractor<'a, 't> {
                     header.truncate(trim_where(&header).len());
                 }
             } else {
-                fields = items(body).iter().filter_map(|f| self.field(f)).collect();
+                fields = items(body)
+                    .iter()
+                    .filter(|f| !self.is_excluded(f))
+                    .filter_map(|f| self.field(f))
+                    .collect();
             }
         }
         let (methods, implements) = self.attached(node);
@@ -911,7 +998,7 @@ impl<'a, 't> Extractor<'a, 't> {
     }
 
     /// Methods and traits attached to the type declared by `node`.
-    fn attached(&self, node: Node) -> (Vec<Declaration>, Vec<String>) {
+    fn attached(&self, node: Node) -> (Vec<Declaration>, Vec<Implementation>) {
         self.type_ids
             .get(&node.id())
             .map(|id| &self.types[*id])
@@ -924,6 +1011,7 @@ impl<'a, 't> Extractor<'a, 't> {
             name: self.name(item.node)?.to_string(),
             ty: self.text(item.node.child_by_field_name("type")?),
             visibility: visibility(item.node),
+            cfg: self.cfg(item),
             doc: self.doc(item),
         })
     }
@@ -932,11 +1020,24 @@ impl<'a, 't> Extractor<'a, 't> {
     fn tuple_fields(&self, body: Node) -> String {
         let mut fields = Vec::new();
         let mut modifier = String::new();
+        let mut attributes = Vec::new();
         for child in body.named_children(&mut body.walk()) {
             match child.kind() {
-                "attribute_item" | "line_comment" | "block_comment" => {}
+                "attribute_item" => attributes.push(child),
+                "line_comment" | "block_comment" => {}
                 "visibility_modifier" => modifier = format!("{} ", self.text(child)),
-                _ => fields.push(std::mem::take(&mut modifier) + &self.text(child)),
+                _ => {
+                    let field = std::mem::take(&mut modifier) + &self.text(child);
+                    let item = Item {
+                        node: child,
+                        attributes: std::mem::take(&mut attributes),
+                        docs: Vec::new(),
+                    };
+                    if !self.is_excluded(&item) {
+                        let cfg = self.cfg(&item);
+                        fields.push(format!("{cfg} {field}").trim_start().to_string());
+                    }
+                }
             }
         }
         format!("({})", fields.join(", "))
@@ -946,7 +1047,13 @@ impl<'a, 't> Extractor<'a, 't> {
         let node = item.node;
         let variants: SmallVec<[String; 6]> = node
             .child_by_field_name("body")
-            .map(|body| items(body).iter().map(|v| self.variant(v)).collect())
+            .map(|body| {
+                items(body)
+                    .iter()
+                    .filter(|variant| !self.is_excluded(variant))
+                    .map(|variant| self.variant(variant))
+                    .collect()
+            })
             .unwrap_or_default();
         let (methods, implements) = self.attached(node);
         Some(Declaration::Enum {
@@ -972,8 +1079,13 @@ impl<'a, 't> Extractor<'a, 't> {
                 } else {
                     let fields: Vec<String> = items(body)
                         .iter()
+                        .filter(|f| !self.is_excluded(f))
                         .filter_map(|f| self.field(f))
-                        .map(|f| format!("{}: {}", f.name, f.ty))
+                        .map(|f| {
+                            format!("{} {}: {}", f.cfg, f.name, f.ty)
+                                .trim_start()
+                                .to_string()
+                        })
                         .collect();
                     variant.push_str(&match fields.join(", ") {
                         fields if fields.is_empty() => " {}".to_string(),
@@ -1039,8 +1151,10 @@ impl<'a, 't> Extractor<'a, 't> {
             visibility: match self.masked_pub(item.node) {
                 None => visibility(item.node),
                 Some("pub") => Visibility::Public,
+                Some("pub(self)") => Visibility::Private,
                 Some("pub(crate)" | "pub(in crate)") => Visibility::Crate,
-                Some(_) => Visibility::Private,
+                Some("pub(super)") => Visibility::Super,
+                Some(_) => Visibility::Restricted,
             },
             location: location(item.node),
             doc: self.doc(item),
@@ -1137,6 +1251,7 @@ impl<'a, 't> Extractor<'a, 't> {
             },
             location: location(node),
             is_async: false,
+            is_test: false,
             doc: self.doc(item),
         })
     }
@@ -1360,10 +1475,10 @@ fn visibility(node: Node) -> Visibility {
     };
     match modifier.named_child(0).map(|scope| scope.kind()) {
         None => Visibility::Public,
-        // pub(crate) and pub(in crate)
+        Some("self") => Visibility::Private,
         Some("crate") => Visibility::Crate,
-        // pub(self), pub(super) and pub(in path)
-        Some(_) => Visibility::Private,
+        Some("super") => Visibility::Super,
+        Some(_) => Visibility::Restricted,
     }
 }
 
@@ -1506,6 +1621,7 @@ pub enum Status {
         // With include_private = true
         let opts = ExtractOptions {
             include_private: true,
+            include_tests: true,
             ..Default::default()
         };
         let (_, decls) = extract(code, &opts).unwrap().into_parts();
@@ -1535,6 +1651,7 @@ pub async fn fetch_data() -> Result<(), Error> {}
         let options = ExtractOptions {
             include_docs,
             include_private,
+            include_tests: include_private,
         };
         extract(code, &options).unwrap()
     }
@@ -1551,10 +1668,10 @@ pub async fn fetch_data() -> Result<(), Error> {}
         decls.iter().map(Declaration::header).collect()
     }
 
-    fn implements(decl: &Declaration) -> &[String] {
+    fn implements(decl: &Declaration) -> Vec<&str> {
         match decl {
             Declaration::Struct { implements, .. } | Declaration::Enum { implements, .. } => {
-                implements
+                implements.iter().map(|i| i.name.as_str()).collect()
             }
             _ => panic!("expected struct or enum"),
         }
@@ -1904,10 +2021,22 @@ pub async fn fetch_data() -> Result<(), Error> {}
         };
         assert_eq!(
             fields.iter().map(|f| f.visibility).collect::<Vec<_>>(),
-            [Visibility::Private, Visibility::Crate, Visibility::Public]
+            [Visibility::Super, Visibility::Crate, Visibility::Public]
         );
 
         let decls = all(code);
+        let visibilities: Vec<_> = decls.iter().map(Declaration::visibility).collect();
+
+        assert_eq!(
+            visibilities,
+            [
+                Visibility::Super,
+                Visibility::Private,
+                Visibility::Restricted,
+                Visibility::Crate,
+                Visibility::Public
+            ]
+        );
         assert_eq!(decls.len(), 5);
         assert_eq!(decls[0].header(), "pub(super) fn sup()");
         assert_eq!(decls[3].visibility(), Visibility::Crate);
@@ -2283,5 +2412,77 @@ pub async fn fetch_data() -> Result<(), Error> {}
         // A private trait stays out of the implemented ones.
         assert!(implements(&extraction.declarations[0]).is_empty());
         assert_eq!(extract_with(code, false, true).hidden, 0);
+    }
+
+    #[test]
+    fn test_only_code_is_left_out() {
+        let code = "pub struct S { #[cfg(test)] pub probe: u8, pub a: u8 }
+             pub struct T(#[cfg(test)] pub u8, pub u16);
+             pub enum E { A, #[cfg(test)] B, C { #[cfg(test)] x: u8, y: u8 } }
+             mod inner { #![cfg(test)] pub fn f() {} }";
+        let options = |include_tests| ExtractOptions {
+            include_docs: false,
+            include_private: true,
+            include_tests,
+        };
+        let without = extract(code, &options(false)).unwrap().declarations;
+        assert_eq!(
+            headers(&without),
+            ["pub struct S", "pub struct T(pub u16)", "pub enum E"]
+        );
+        let Declaration::Struct { fields, .. } = &without[0] else {
+            panic!("expected struct");
+        };
+        assert_eq!(fields.len(), 1);
+        let Declaration::Enum { variants, .. } = &without[2] else {
+            panic!("expected enum");
+        };
+        assert_eq!(variants.to_vec(), ["A", "C { y: u8 }"]);
+        assert_eq!(extract(code, &options(true)).unwrap().declarations.len(), 4);
+
+        let file = "#![cfg(test)]\nuse a::b;\npub fn f() {}";
+        let extraction = extract(file, &options(false)).unwrap();
+        assert!(extraction.declarations.is_empty() && extraction.imports.is_empty());
+        assert_eq!(extract(file, &options(true)).unwrap().declarations.len(), 1);
+    }
+
+    #[test]
+    fn test_test_attributes() {
+        for (attribute, expected) in [
+            ("test", true),
+            ("tokio::test(flavor = \"multi_thread\")", true),
+            ("test_case(1, 2; \"name\")", true),
+            ("cfg_attr(not(miri), test)", true),
+            (
+                "cfg_attr(all(unix, feature = \"a\"), ignore, tokio::test)",
+                true,
+            ),
+            ("cfg_attr(test, inline)", false),
+            ("inline", false),
+        ] {
+            let decls = all(&format!("#[{attribute}]\nfn f() {{}}"));
+            let is_test = matches!(decls[0], Declaration::Function { is_test: true, .. });
+            assert_eq!(is_test, expected, "{attribute}");
+        }
+    }
+
+    #[test]
+    fn test_impls_have_a_line() {
+        let decls = all("#[derive(Debug)]\nstruct S;\n\nimpl Drop for S { fn drop(&mut self) {} }");
+        let Declaration::Struct { implements, .. } = &decls[0] else {
+            panic!("expected struct");
+        };
+        let shown: Vec<String> = implements.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["Debug", "Drop:4"]);
+    }
+
+    #[test]
+    fn test_fields_keep_their_cfg() {
+        let decls = all("struct S { #[cfg(unix)] a: u8 }\nstruct T(#[cfg(unix)] pub u8);");
+        let Declaration::Struct { fields, .. } = &decls[0] else {
+            panic!("expected struct");
+        };
+        assert_eq!(fields[0].cfg, "#[cfg(unix)]");
+        assert_eq!(decls[1].header(), "struct T(#[cfg(unix)] pub u8)");
     }
 }

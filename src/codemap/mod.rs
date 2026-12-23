@@ -145,6 +145,10 @@ pub enum Visibility {
     Private,
     /// Rust pub(crate)
     Crate,
+    /// Rust pub(super)
+    Super,
+    /// Rust pub(in path)
+    Restricted,
     /// Python _ prefix convention
     Protected,
 }
@@ -155,6 +159,8 @@ impl std::fmt::Display for Visibility {
             Visibility::Public => write!(f, "pub"),
             Visibility::Private => write!(f, "private"),
             Visibility::Crate => write!(f, "pub(crate)"),
+            Visibility::Super => write!(f, "pub(super)"),
+            Visibility::Restricted => write!(f, "pub(in path)"),
             Visibility::Protected => write!(f, "protected"),
         }
     }
@@ -191,6 +197,8 @@ pub struct Field {
     pub name: String,
     pub ty: String,
     pub visibility: Visibility,
+    /// Conditions under which it exists, e.g. `#[cfg(unix)]` (Rust).
+    pub cfg: String,
     pub doc: Option<String>,
 }
 
@@ -210,6 +218,24 @@ impl Member {
     }
 }
 
+/// A trait that a type implements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Implementation {
+    /// The trait as written, with ` for &Type` if it is not for the type itself.
+    pub name: String,
+    /// Where the `impl` starts, or `None` if the trait is derived.
+    pub line: Option<usize>,
+}
+
+impl std::fmt::Display for Implementation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "{}:{}", self.name, line),
+            None => write!(f, "{}", self.name),
+        }
+    }
+}
+
 /// A declaration extracted from source code.
 ///
 /// Every non-function variant carries a `header`: the declaration as written in
@@ -225,6 +251,8 @@ pub enum Declaration {
         visibility: Visibility,
         location: Location,
         is_async: bool,
+        /// Whether a test runner calls this function.
+        is_test: bool,
         doc: Option<String>,
     },
     /// A struct declaration with fields and optional methods (Rust struct, Go struct).
@@ -236,7 +264,7 @@ pub enum Declaration {
         location: Location,
         methods: Vec<Declaration>, // Vec needed for recursive type
         /// Implemented traits, as written (Rust).
-        implements: Vec<String>,
+        implements: Vec<Implementation>,
         doc: Option<String>,
     },
     /// An enum declaration with variants (Rust enum, TS enum).
@@ -249,7 +277,7 @@ pub enum Declaration {
         location: Location,
         methods: Vec<Declaration>,
         /// Implemented traits, as written (Rust).
-        implements: Vec<String>,
+        implements: Vec<Implementation>,
         doc: Option<String>,
     },
     /// A trait declaration with its items (Rust trait).
@@ -340,6 +368,10 @@ impl Declaration {
     /// Get the name of this declaration.
     pub fn name(&self) -> &str {
         common_field!(self, name)
+    }
+
+    pub(crate) fn set_visibility(&mut self, new: Visibility) {
+        *common_field!(self, visibility) = new;
     }
 
     /// Get the visibility of this declaration.
@@ -662,6 +694,8 @@ pub struct ExtractOptions {
     pub include_docs: bool,
     /// Include private items.
     pub include_private: bool,
+    /// Include what only exists in test builds (Rust `#[cfg(test)]`).
+    pub include_tests: bool,
 }
 
 impl ExtractOptions {
@@ -669,6 +703,7 @@ impl ExtractOptions {
         Self {
             include_docs: true,
             include_private: true,
+            include_tests: false,
         }
     }
 
@@ -676,6 +711,7 @@ impl ExtractOptions {
         Self {
             include_docs: false,
             include_private: false,
+            include_tests: false,
         }
     }
 }
@@ -698,6 +734,12 @@ pub enum CodemapError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// Whether this is a `.d.ts`, `.d.mts` or `.d.cts` file.
+fn is_declaration_file(path: &Path) -> bool {
+    let stem = path.file_stem().map(Path::new);
+    stem.and_then(Path::extension).is_some_and(|e| e == "d")
 }
 
 /// Extract a codemap from a source file.
@@ -724,6 +766,9 @@ pub fn extract_codemap(
 
     let result = match language {
         Language::Rust => rust::extract(content, options),
+        Language::TypeScript if is_declaration_file(path) => {
+            typescript::extract_declaration_file(content, options)
+        }
         Language::TypeScript | Language::Tsx => typescript::extract(content, language, options),
         Language::JavaScript | Language::Jsx => javascript::extract(content, language, options),
         Language::Python => python::extract(content, options),
@@ -775,6 +820,7 @@ mod tests {
             visibility: Visibility::Public,
             location: Location::single_line(1),
             is_async: false,
+            is_test: false,
             doc: None,
         };
         assert_eq!(func.name(), "test");

@@ -167,14 +167,31 @@ fn extract_function(node: Node, content: &str, options: &ExtractOptions) -> Opti
         .child_by_field_name("body")
         .map_or(node.end_byte(), |body| body.start_byte());
 
+    let signature = source_until(node, end, content);
+    let is_test = is_test_signature(&name, &signature);
     Some(Declaration::Function {
-        signature: source_until(node, end, content),
+        signature,
         visibility: go_visibility(&name),
         name,
         location: location(node),
         is_async: false, // Go doesn't have async keyword
+        is_test,
         doc: leading_doc(node, content, options),
     })
+}
+
+/// Whether `go test` would run this function: `func TestX(t *testing.T)`.
+fn is_test_signature(name: &str, signature: &str) -> bool {
+    let is_named_so = ["Test", "Benchmark", "Fuzz"].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.starts_with(char::is_lowercase))
+    });
+    // Neither a receiver, nor further parameters, nor a result.
+    let parameter = signature
+        .strip_prefix("func ")
+        .and_then(|s| s.trim_start().strip_prefix(name)?.strip_prefix('('))
+        .and_then(|s| s.trim_end().strip_suffix(')'));
+    is_named_so && parameter.is_some_and(|p| p.contains("*testing.") && !p.contains([',', ')']))
 }
 
 /// Extract a `type_spec` (`type X Y`) or a `type_alias` (`type X = Y`).
@@ -256,6 +273,7 @@ fn extract_fields(list: Node, content: &str, options: &ExtractOptions) -> Vec<Fi
         let names = names(node, content);
         if names.is_empty() {
             fields.push(Field {
+                cfg: String::new(),
                 name: String::new(),
                 ty: field_source(node, content), // includes the `*` of a pointer
                 visibility: go_visibility(&base_type_name(ty, content).unwrap_or_default()),
@@ -265,6 +283,7 @@ fn extract_fields(list: Node, content: &str, options: &ExtractOptions) -> Vec<Fi
         }
         for name in names {
             fields.push(Field {
+                cfg: String::new(),
                 visibility: go_visibility(&name),
                 name,
                 ty: source(ty, content),
@@ -747,6 +766,7 @@ func privateFunc() {}
 ";
         let opts = ExtractOptions {
             include_private: true,
+            include_tests: true,
             ..Default::default()
         };
         let (_, decls) = extract(code, &opts).unwrap().into_parts();
@@ -785,6 +805,7 @@ func (h *Handler) Handle(req Request) Response {
         let options = ExtractOptions {
             include_docs: true,
             include_private,
+            include_tests: include_private,
         };
         extract(code, &options).unwrap().declarations
     }
@@ -1312,5 +1333,20 @@ const x, _, Y = 1, 2, 3
         assert_eq!(extract(code, &options).unwrap().hidden, 4);
         options.include_private = true;
         assert_eq!(extract(code, &options).unwrap().hidden, 0);
+    }
+
+    #[test]
+    fn test_only_what_go_test_runs_is_a_test() {
+        let code = "package p\nfunc TestA(t *testing.T) {}\nfunc Test(t *testing.T) {}\n\
+                    func BenchmarkB(b *testing.B) {}\nfunc Testing(t *testing.T) {}\n\
+                    func TestDB(t *testing.T, name string) *sql.DB { return nil }\n\
+                    func TestC(t *testing.T) int { return 1 }\n\
+                    func (s *Suite) TestD(t *testing.T) {}\n";
+        let tests: Vec<String> = declarations(code, true)
+            .iter()
+            .filter(|d| matches!(d, Declaration::Function { is_test: true, .. }))
+            .map(|d| d.name().to_string())
+            .collect();
+        assert_eq!(tests, ["TestA", "Test", "BenchmarkB"]);
     }
 }

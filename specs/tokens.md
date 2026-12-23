@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Estimate token counts for text content to manage LLM context budgets. Uses tiktoken-rs for accurate counts with fallback to heuristics.
+Count tokens of text content to manage LLM context budgets. Uses tiktoken-rs, with fallback to a heuristic.
 
 ## Types
 
@@ -17,17 +17,16 @@ pub enum Encoding {
 }
 ```
 
-| Encoding | Model | Description |
-|----------|-------|-------------|
-| `Cl100kBase` | GPT-4, GPT-3.5 | Standard ChatGPT tokenizer |
-| `O200kBase` | GPT-4o | Newer tokenizer, slightly different |
+| Encoding | Model | Name |
+|----------|-------|------|
+| `Cl100kBase` | GPT-4, GPT-3.5 | `cl100k_base`, or `cl100k` when parsed |
+| `O200kBase` | GPT-4o | `o200k_base`, or `o200k` when parsed |
 
 ### TokenCounter
 
 ```rust
 pub struct TokenCounter {
     encoding: Encoding,
-    tokenizer: Option<CoreBPE>,  // Lazily initialized
 }
 ```
 
@@ -39,21 +38,14 @@ pub struct TokenCounter {
 pub fn count_tokens(text: &str) -> usize
 ```
 
-**Preconditions:**
-- `text` is valid UTF-8
-
 **Postconditions:**
-- Returns approximate token count
-- Uses default encoding (Cl100kBase)
+- Returns token count using the default encoding (Cl100kBase)
 
 ### count_tokens_with_encoding
 
 ```rust
 pub fn count_tokens_with_encoding(text: &str, encoding: Encoding) -> usize
 ```
-
-**Preconditions:**
-- `text` is valid UTF-8
 
 **Postconditions:**
 - Returns token count using specified encoding
@@ -65,36 +57,31 @@ pub fn count_tokens_with_encoding(text: &str, encoding: Encoding) -> usize
 impl TokenCounter {
     pub fn new(encoding: Encoding) -> Self;
     pub fn count(&self, text: &str) -> usize;
-    pub fn count_many(&self, texts: &[&str]) -> Vec<usize>;
+    pub fn count_many<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> Vec<usize>;
+    pub fn token_boundaries(&self, text: &str) -> Option<Vec<usize>>;
+    pub fn encoding(&self) -> Encoding;
 }
 ```
 
-**Note:** `TokenCounter` caches the tokenizer for repeated use.
+`token_boundaries` returns the byte offset at which each token starts, plus the length of the text.
 
 ## Implementation
 
 ### Primary: tiktoken-rs
 
-```rust
-use tiktoken_rs::CoreBPE;
+Text is tokenized with `encode_ordinary`. Two kinds of cuts keep this fast:
 
-fn tiktoken_count(text: &str, encoding: Encoding) -> Option<usize> {
-    let bpe = match encoding {
-        Encoding::Cl100kBase => tiktoken_rs::cl100k_base()?,
-        Encoding::O200kBase => tiktoken_rs::o200k_base()?,
-    };
-    Some(bpe.encode_ordinary(text).len())
-}
-```
+- **Parallel chunks**: Text is split into chunks of about 64KB, only after a newline that is followed by neither whitespace nor `/`. No token spans such a place in either encoding, so the counts add up to exactly that of the whole.
+- **Long runs**: tiktoken's time is quadratic in the length of an unbroken run, and it panics on about a million whitespace characters. Runs of only letters, only punctuation or only whitespace are therefore cut every 4096 bytes.
 
 ### Fallback: Heuristic
 
-If tiktoken fails to initialize (missing data files, etc.), use character-based estimate:
+If tiktoken fails to initialize, use a character-based estimate:
 
 ```rust
 fn fallback_count(text: &str) -> usize {
-    // Rough approximation: ~4 characters per token
-    (text.len() + 3) / 4
+    // Rough approximation: ~4 bytes per token
+    text.len().div_ceil(4)
 }
 ```
 
@@ -108,22 +95,10 @@ pub fn count_tokens_with_encoding(text: &str, encoding: Encoding) -> usize {
 
 ## Accuracy
 
-### tiktoken (Primary)
-
-- Exact token count for OpenAI models
-- Matches what the API would charge
-- Handles special tokens correctly
-
-### Heuristic (Fallback)
-
-| Content Type | Heuristic | Actual | Error |
-|--------------|-----------|--------|-------|
-| English prose | ~4 chars/token | ~4.2 | ~5% |
-| Code | ~4 chars/token | ~3.5 | ~15% |
-| JSON/XML | ~4 chars/token | ~3.0 | ~25% |
-| CJK text | ~4 chars/token | ~1.5 | ~60% |
-
-**Recommendation:** Use tiktoken for accuracy. Heuristic is only for graceful degradation.
+- Exact for the chosen encoding, except in text with an unbroken run of over 4KB, where each cut may add about a token
+- Special tokens such as `<|endoftext|>` are counted as ordinary text
+- For models with another tokenizer, such as Claude, the count is an estimate
+- The heuristic is only for graceful degradation
 
 ## Special Cases
 
@@ -134,59 +109,46 @@ count_tokens("") == 0
 
 ### Whitespace Only
 ```rust
-count_tokens("   \n\t") == 1  // Single whitespace token (varies by encoding)
+count_tokens("   \n\t") == 2
 ```
 
 ### Unicode
 
 ```rust
-count_tokens("Hello") == 1      // Single word
-count_tokens("Héllo") == 1      // Accented characters
-count_tokens("こんにちは") == 3    // Japanese (more tokens per char)
+count_tokens("Hello") == 1
+count_tokens("Héllo") == 3      // Accented characters
+count_tokens("こんにちは") == 1    // A common word is one token
 ```
 
 ### Code Tokens
 
 ```rust
-// Code typically has more tokens per character
-count_tokens("fn main() { println!(\"Hello\"); }") == 12
+count_tokens("fn main() { println!(\"Hello\"); }") == 9
 ```
 
 ### Special Characters
 
 ```rust
-count_tokens("```rust\nfn main() {}\n```") == 9
+count_tokens("```rust\nfn main() {}\n```") == 8
 ```
 
 ## Batch Counting
 
-For efficiency when counting many strings:
-
-```rust
-impl TokenCounter {
-    pub fn count_many(&self, texts: &[&str]) -> Vec<usize> {
-        texts.iter().map(|t| self.count(t)).collect()
-    }
-}
-```
-
-**Note:** tiktoken's `encode_ordinary` is thread-safe, so this can be parallelized with rayon.
+`count_many` counts strings one after another. A `TokenCounter` can be shared between threads, so callers with many strings can use rayon's `par_iter()` instead, as the output and builder modules do.
 
 ## Caching
 
 ### Tokenizer Initialization
 
-tiktoken initialization is expensive (~50ms). Cache the tokenizer:
+Tokenizers are cached for the life of the process, once per encoding:
 
 ```rust
-use std::sync::OnceLock;
-
 static CL100K: OnceLock<Option<CoreBPE>> = OnceLock::new();
 
-fn get_cl100k() -> Option<&'static CoreBPE> {
-    CL100K.get_or_init(|| tiktoken_rs::cl100k_base().ok()).as_ref()
-}
+CL100K.get_or_init(|| tiktoken_rs::cl100k_base().ok()).as_ref()
 ```
+
+`Pith::build` loads the tokenizer on another thread while it scans, as loading takes longer than scanning most projects.
 
 ### Per-File Results
 
@@ -194,91 +156,60 @@ Don't cache token counts per file - they're cheap to recompute and caching adds 
 
 ## Integration
 
-### With Codemap
-
-```rust
-let codemap = extract_codemap(path, content, language, options);
-let rendered = render_codemap(&codemap);
-codemap.token_count = count_tokens(&rendered);
-```
-
 ### With Output
 
-```rust
-let output = format_output(&tree, &codemaps, &selection);
-let total_tokens = count_tokens(&output.file_map)
-    + count_tokens(&output.codemaps)
-    + count_tokens(&output.selected_files);
-```
+Every section of the text output is counted piece by piece. Pieces end where a token always ends, so the total in `<token_summary>` is exactly the count of the whole output, the summary included. The same holds for `summary.total_tokens` in JSON. See [output.md](output.md#token-counting-for-output).
 
 ## CLI Integration
 
 ### tokens Subcommand
 
-```
-pith tokens <PATH> [OPTIONS]
-
-Options:
-  --encoding <ENCODING>  Token encoding [default: cl100k] [possible values: cl100k, o200k]
-  --per-file             Show tokens per file instead of total
-  --json                 Output as JSON
-```
+See [cli.md](cli.md#tokens). `codemap` and `context` take `--encoding` too, for their token summary.
 
 ### Example Output
 
 **Default (total):**
 ```
-Total tokens: 12,345
+Total: 310 tokens
 ```
 
 **Per-file:**
 ```
-src/lib.rs: 2,345
-src/main.rs: 1,234
-src/utils/helpers.rs: 567
-Total: 4,146
+project/src/utils/helpers.rs: 48 tokens
+project/src/lib.rs: 175 tokens
+project/src/main.rs: 26 tokens
+project/tests/integration.rs: 38 tokens
+project/Cargo.toml: 23 tokens
+Total: 310 tokens
 ```
 
 **JSON:**
 ```json
 {
-  "total": 4146,
+  "total": 310,
+  "encoding": "cl100k_base",
   "files": {
-    "src/lib.rs": 2345,
-    "src/main.rs": 1234,
-    "src/utils/helpers.rs": 567
+    "project/Cargo.toml": 23,
+    "project/src/lib.rs": 175,
+    "project/src/main.rs": 26,
+    "project/src/utils/helpers.rs": 48,
+    "project/tests/integration.rs": 38
   }
 }
 ```
 
 ## Error Handling
 
-Token counting should never fail - always return a value:
-
-```rust
-pub fn count_tokens(text: &str) -> usize {
-    // Try tiktoken first
-    if let Some(count) = tiktoken_count(text, Encoding::Cl100kBase) {
-        return count;
-    }
-
-    // Fall back to heuristic
-    fallback_count(text)
-}
-```
-
-No `Result` type - always succeeds with best-effort count.
+Token counting should never fail - always return a value. No `Result` type - always succeeds with best-effort count.
 
 ## Performance
 
-| Operation | Time | Notes |
-|-----------|------|-------|
-| Tokenizer init | ~50ms | Once per encoding |
-| Count 1KB | ~0.1ms | After init |
-| Count 1MB | ~10ms | After init |
-| Fallback 1KB | ~0.01ms | Character count only |
+One run each of the release binary's `pith tokens` on a Mac, process start included:
 
-**Recommendation:** Initialize tokenizer once at startup, reuse for all counts.
+| Input | Time |
+|-------|------|
+| Empty file (loads the tokenizer) | 0.03s |
+| 840KB of Rust | 0.04s, 0.15s CPU |
 
 ## Examples
 
@@ -304,20 +235,15 @@ let tokens = count_tokens_with_encoding(
 let counter = TokenCounter::new(Encoding::Cl100kBase);
 let count1 = counter.count("First text");
 let count2 = counter.count("Second text");
-let counts = counter.count_many(&["a", "b", "c"]);
+let counts = counter.count_many(["a", "b", "c"]);
 ```
 
-### In Pipeline
+### Files of a Project
 
 ```rust
-walk(path)
-    .filter_map(|e| e.ok())
-    .filter(|e| e.file_type == FileType::File)
-    .map(|e| {
-        let content = fs::read_to_string(&e.path).ok()?;
-        let tokens = count_tokens(&content);
-        Some((e.path, tokens))
-    })
-    .filter_map(|x| x)
-    .collect::<Vec<_>>()
+let counts = Pith::new("./project").count_tokens()?;
+for (path, tokens) in &counts.files {
+    println!("{}: {tokens}", path.display());
+}
+println!("{}", counts.total());
 ```

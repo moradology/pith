@@ -26,18 +26,18 @@
 //! # Quick Start
 //!
 //! ```no_run
-//! use pith::builder::Pith;
-//! use pith::filter::Language;
+//! use pith::{Language, Pith};
 //!
-//! // Extract codemaps from a project
+//! # fn main() -> Result<(), pith::PithError> {
 //! let result = Pith::new("./my-project")
 //!     .languages(&[Language::Rust, Language::TypeScript])
 //!     .include_docs(true)
-//!     .build()
-//!     .unwrap();
+//!     .build()?;
 //!
-//! println!("Found {} files with codemaps", result.codemaps.len());
-//! println!("Codemaps: {}", result.codemaps.len());
+//! println!("Files: {}", result.codemaps.len());
+//! println!("Tokens: {}", result.total_tokens());
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Modules
@@ -57,21 +57,24 @@
 //! - Python (`.py`, `.pyi`)
 //! - Go (`.go`)
 
+mod budget;
 pub mod builder;
 pub mod codemap;
 pub mod errors;
 pub mod filter;
 pub mod output;
+mod render;
+mod select;
 pub mod tokens;
 pub mod tree;
 pub mod walker;
 
 // Re-export key types at crate root for convenience
-pub use builder::{Pith, PithResult};
+pub use builder::{Pith, PithResult, TokenCounts};
 pub use codemap::{Codemap, CodemapError, Declaration, Location, Visibility};
 pub use errors::PithError;
 pub use filter::{FilterError, Language};
 pub use output::OutputError;
 pub use tokens::{count_tokens, Encoding, TokenCounter};
 pub use tree::{FileNode, NodeKind, RenderOptions};
-pub use walker::WalkError;
+pub use walker::{SkippedFile, WalkError};

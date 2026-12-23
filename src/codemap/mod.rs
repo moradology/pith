@@ -191,9 +191,31 @@ pub struct Field {
     pub name: String,
     pub ty: String,
     pub visibility: Visibility,
+    pub doc: Option<String>,
+}
+
+/// A member of a trait or interface, as a normalized one-line signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub signature: String,
+    pub doc: Option<String>,
+}
+
+impl Member {
+    pub fn new(signature: impl Into<String>, doc: Option<String>) -> Self {
+        Self {
+            signature: signature.into(),
+            doc,
+        }
+    }
 }
 
 /// A declaration extracted from source code.
+///
+/// Every non-function variant carries a `header`: the declaration as written in
+/// the source, minus its body, on one line (e.g. `pub struct Foo<T: Clone>`,
+/// `export class A extends B`, `const MAX: usize = 3`). Output is rendered from
+/// it, so language-specific syntax survives without per-language renderers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Declaration {
     /// A function or method declaration (Rust fn, Python def, Go func, JS/TS function).
@@ -208,46 +230,70 @@ pub enum Declaration {
     /// A struct declaration with fields and optional methods (Rust struct, Go struct).
     Struct {
         name: String,
-        fields: SmallVec<[Field; 6]>,
+        header: String,
+        fields: Vec<Field>,
         visibility: Visibility,
         location: Location,
         methods: Vec<Declaration>, // Vec needed for recursive type
+        /// Implemented traits, as written (Rust).
+        implements: Vec<String>,
         doc: Option<String>,
     },
-    /// An enum declaration with variants (Rust enum).
+    /// An enum declaration with variants (Rust enum, TS enum).
     Enum {
         name: String,
+        header: String,
+        /// Variants, each normalized to one line.
         variants: SmallVec<[String; 6]>,
         visibility: Visibility,
         location: Location,
+        methods: Vec<Declaration>,
+        /// Implemented traits, as written (Rust).
+        implements: Vec<String>,
         doc: Option<String>,
     },
-    /// A trait declaration with method signatures (Rust trait).
+    /// A trait declaration with its items (Rust trait).
     Trait {
         name: String,
-        methods: SmallVec<[String; 8]>,
+        header: String,
+        members: Vec<Member>,
         visibility: Visibility,
         location: Location,
         doc: Option<String>,
     },
-    /// A type alias (Rust type, Go type, TS type).
+    /// An impl block that cannot be attached to a type declared in the same file.
+    Impl {
+        /// Name of the implementing type.
+        name: String,
+        header: String,
+        methods: Vec<Declaration>,
+        visibility: Visibility,
+        location: Location,
+    },
+    /// A type alias or defined type (Rust type, Go type, TS type).
     TypeAlias {
         name: String,
+        header: String,
         target: String,
         visibility: Visibility,
         location: Location,
+        doc: Option<String>,
     },
-    /// A constant declaration (Rust const, Go const).
+    /// A constant, static, variable or class attribute.
     Const {
         name: String,
+        header: String,
+        /// Declared type, empty when the source does not state one.
         ty: String,
         visibility: Visibility,
         location: Location,
+        doc: Option<String>,
     },
     /// An interface declaration (Go interface, TS interface).
     Interface {
         name: String,
-        members: SmallVec<[String; 8]>,
+        header: String,
+        members: Vec<Member>,
         visibility: Visibility,
         location: Location,
         doc: Option<String>,
@@ -255,53 +301,110 @@ pub enum Declaration {
     /// A class declaration with members (Python class, JS/TS class).
     Class {
         name: String,
+        header: String,
         members: Vec<Declaration>, // Vec needed for recursive type
+        visibility: Visibility,
+        location: Location,
+        doc: Option<String>,
+    },
+    /// An inline module or namespace (Rust mod, TS namespace).
+    Module {
+        name: String,
+        header: String,
+        members: Vec<Declaration>,
         visibility: Visibility,
         location: Location,
         doc: Option<String>,
     },
 }
 
+/// Expand to a match returning one field shared by every `Declaration` variant.
+macro_rules! common_field {
+    ($self:expr, $field:ident) => {
+        match $self {
+            Declaration::Function { $field, .. }
+            | Declaration::Struct { $field, .. }
+            | Declaration::Enum { $field, .. }
+            | Declaration::Trait { $field, .. }
+            | Declaration::Impl { $field, .. }
+            | Declaration::TypeAlias { $field, .. }
+            | Declaration::Const { $field, .. }
+            | Declaration::Interface { $field, .. }
+            | Declaration::Class { $field, .. }
+            | Declaration::Module { $field, .. } => $field,
+        }
+    };
+}
+
 impl Declaration {
     /// Get the name of this declaration.
     pub fn name(&self) -> &str {
-        match self {
-            Declaration::Function { name, .. } => name,
-            Declaration::Struct { name, .. } => name,
-            Declaration::Enum { name, .. } => name,
-            Declaration::Trait { name, .. } => name,
-            Declaration::TypeAlias { name, .. } => name,
-            Declaration::Const { name, .. } => name,
-            Declaration::Interface { name, .. } => name,
-            Declaration::Class { name, .. } => name,
-        }
+        common_field!(self, name)
     }
 
     /// Get the visibility of this declaration.
     pub fn visibility(&self) -> Visibility {
-        match self {
-            Declaration::Function { visibility, .. } => *visibility,
-            Declaration::Struct { visibility, .. } => *visibility,
-            Declaration::Enum { visibility, .. } => *visibility,
-            Declaration::Trait { visibility, .. } => *visibility,
-            Declaration::TypeAlias { visibility, .. } => *visibility,
-            Declaration::Const { visibility, .. } => *visibility,
-            Declaration::Interface { visibility, .. } => *visibility,
-            Declaration::Class { visibility, .. } => *visibility,
-        }
+        *common_field!(self, visibility)
     }
 
     /// Get the location of this declaration.
     pub fn location(&self) -> Location {
+        *common_field!(self, location)
+    }
+
+    /// The one-line source form of this declaration, without its body.
+    pub fn header(&self) -> &str {
         match self {
-            Declaration::Function { location, .. } => *location,
-            Declaration::Struct { location, .. } => *location,
-            Declaration::Enum { location, .. } => *location,
-            Declaration::Trait { location, .. } => *location,
-            Declaration::TypeAlias { location, .. } => *location,
-            Declaration::Const { location, .. } => *location,
-            Declaration::Interface { location, .. } => *location,
-            Declaration::Class { location, .. } => *location,
+            Declaration::Function { signature, .. } => signature,
+            Declaration::Struct { header, .. }
+            | Declaration::Enum { header, .. }
+            | Declaration::Trait { header, .. }
+            | Declaration::Impl { header, .. }
+            | Declaration::TypeAlias { header, .. }
+            | Declaration::Const { header, .. }
+            | Declaration::Interface { header, .. }
+            | Declaration::Class { header, .. }
+            | Declaration::Module { header, .. } => header,
+        }
+    }
+
+    /// Get the doc comment, if one was extracted.
+    pub fn doc(&self) -> Option<&str> {
+        match self {
+            Declaration::Impl { .. } => None,
+            Declaration::Function { doc, .. }
+            | Declaration::Struct { doc, .. }
+            | Declaration::Enum { doc, .. }
+            | Declaration::Trait { doc, .. }
+            | Declaration::TypeAlias { doc, .. }
+            | Declaration::Const { doc, .. }
+            | Declaration::Interface { doc, .. }
+            | Declaration::Class { doc, .. }
+            | Declaration::Module { doc, .. } => doc.as_deref(),
+        }
+    }
+
+    /// The mutable counterpart of [`Self::children`].
+    fn children_mut(&mut self) -> Option<&mut Vec<Declaration>> {
+        match self {
+            Declaration::Struct { methods, .. }
+            | Declaration::Enum { methods, .. }
+            | Declaration::Impl { methods, .. } => Some(methods),
+            Declaration::Class { members, .. } | Declaration::Module { members, .. } => {
+                Some(members)
+            }
+            _ => None,
+        }
+    }
+
+    /// Declarations nested inside this one (methods, class or module members).
+    pub fn children(&self) -> &[Declaration] {
+        match self {
+            Declaration::Struct { methods, .. }
+            | Declaration::Enum { methods, .. }
+            | Declaration::Impl { methods, .. } => methods,
+            Declaration::Class { members, .. } | Declaration::Module { members, .. } => members,
+            _ => &[],
         }
     }
 
@@ -318,6 +421,145 @@ pub struct Import {
     pub source: String,
     /// Imported items. Empty for wildcard or default imports.
     pub items: SmallVec<[String; 4]>,
+    /// The import as written, normalized to one line without a trailing semicolon.
+    pub statement: String,
+}
+
+/// What a language extractor returns.
+#[derive(Debug, Default)]
+pub(crate) struct Extraction {
+    pub imports: Vec<Import>,
+    pub declarations: Vec<Declaration>,
+    /// Set when the parser had to skip source it did not understand.
+    pub parse_error: Option<String>,
+    /// Private declarations, members included, left out of `declarations`.
+    pub hidden: usize,
+}
+
+#[cfg(test)]
+impl Extraction {
+    pub(crate) fn into_parts(self) -> (Vec<Import>, Vec<Declaration>) {
+        (self.imports, self.declarations)
+    }
+}
+
+/// Describe the first syntax error in a tree, if any.
+pub(crate) fn syntax_error(root: Node) -> Option<String> {
+    if !root.has_error() {
+        return None;
+    }
+    let mut node = root;
+    // Descend to the first erroneous leaf-most node.
+    while !node.is_error() && !node.is_missing() {
+        let next = node
+            .children(&mut node.walk())
+            .find(|c| c.has_error() || c.is_missing());
+        match next {
+            Some(child) => node = child,
+            None => break,
+        }
+    }
+    if node == root && node.is_error() {
+        // The whole file failed: point at the first token left outside an item.
+        let stray = node.children(&mut node.walk()).find(|c| !c.is_named());
+        node = stray.unwrap_or(node);
+    }
+    Some(format!(
+        "syntax not understood near line {}; this codemap may be incomplete",
+        node.start_position().row + 1
+    ))
+}
+
+/// Source text of `node` on one line, without comments.
+pub(crate) fn one_line(node: Node, content: &str) -> String {
+    one_line_range(node, node.start_byte(), node.end_byte(), content)
+}
+
+/// Like [`one_line`], restricted to the byte range `start..end` within `node`.
+///
+/// Comments are dropped, and each run of whitespace containing a line break or
+/// a dropped comment is reduced to a single space, or to nothing next to a
+/// bracket. String literals are copied verbatim. Pass the start of a body as
+/// `end` to get a declaration header.
+pub(crate) fn one_line_range(node: Node, start: usize, end: usize, content: &str) -> String {
+    fn visit(node: Node, start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+        if node.end_byte() <= start || node.start_byte() >= end {
+            return;
+        }
+        if node.kind().contains("comment") || node.kind() == "line_continuation" {
+            return;
+        }
+        let verbatim = node.child_count() == 0
+            || matches!(
+                node.kind(),
+                "string"
+                    | "string_literal"
+                    | "raw_string_literal"
+                    | "template_string"
+                    | "interpreted_string_literal"
+                    | "char_literal"
+                    | "regex"
+            );
+        if verbatim {
+            let range = (node.start_byte().max(start), node.end_byte().min(end));
+            if range.0 < range.1 {
+                out.push(range);
+            }
+            return;
+        }
+        for child in node.children(&mut node.walk()) {
+            visit(child, start, end, out);
+        }
+    }
+
+    let mut tokens = Vec::new();
+    visit(node, start, end, &mut tokens);
+
+    let mut out = String::new();
+    let mut prev_end = None;
+    for (from, to) in tokens {
+        let text = content[from..to].trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(prev_end) = prev_end {
+            let gap: &str = &content[prev_end..from];
+            let broken = gap.contains('\n') || !gap.trim().is_empty();
+            let closes = matches!(text, ")" | "]" | ">");
+            if broken && closes && out.ends_with(',') && !out.ends_with("(,") {
+                out.pop(); // trailing comma of a wrapped list
+            }
+            let hugging = closes || out.ends_with(['(', '[', '<']) || matches!(text, "," | ";");
+            let glued = gap.is_empty() || (broken && hugging);
+            if !glued {
+                out.push(' ');
+            }
+        }
+        out.push_str(text);
+        prev_end = Some(to);
+    }
+    out
+}
+
+/// Most items of a list of strings that are kept.
+const MAX_STRING_ITEMS: usize = 25;
+
+/// Longest list of strings kept.
+const MAX_STRING_LIST: usize = 1000;
+
+/// The items of a list on one line if they are all string literals, as lists of
+/// allowed values and exported names are, unless there are too many.
+pub(crate) fn string_items(items: &[Node], content: &str) -> Option<String> {
+    let is_plain = |item: &Node| {
+        item.kind() == "string"
+            && item.start_position().row == item.end_position().row
+            && find_child_by_kind(*item, "interpolation").is_none()
+    };
+    if items.is_empty() || items.len() > MAX_STRING_ITEMS || !items.iter().all(is_plain) {
+        return None;
+    }
+    let texts: Vec<&str> = items.iter().map(|i| &content[i.byte_range()]).collect();
+    Some(texts.join(", ")).filter(|text| text.len() <= MAX_STRING_LIST)
 }
 
 /// Extracted codemap from a source file.
@@ -333,6 +575,8 @@ pub struct Codemap {
     pub declarations: SmallVec<[Declaration; 16]>,
     /// Parse error if extraction failed.
     pub parse_error: Option<String>,
+    /// Number of private declarations left out because they were not asked for.
+    pub hidden: usize,
 }
 
 impl Codemap {
@@ -344,6 +588,7 @@ impl Codemap {
             imports: SmallVec::new(),
             declarations: SmallVec::new(),
             parse_error: None,
+            hidden: 0,
         }
     }
 
@@ -355,6 +600,7 @@ impl Codemap {
             imports: SmallVec::new(),
             declarations: SmallVec::new(),
             parse_error: Some(error),
+            hidden: 0,
         }
     }
 
@@ -365,16 +611,48 @@ impl Codemap {
 
     /// Count total declarations including nested.
     pub fn declaration_count(&self) -> usize {
-        fn count_nested(decl: &Declaration) -> usize {
-            let nested = match decl {
-                Declaration::Struct { methods, .. } => methods.iter().map(count_nested).sum(),
-                Declaration::Class { members, .. } => members.iter().map(count_nested).sum(),
-                _ => 0,
-            };
-            1 + nested
-        }
-        self.declarations.iter().map(count_nested).sum()
+        declaration_count(&self.declarations)
     }
+
+    /// Number of private declarations that a public view leaves out, whether
+    /// they were extracted or not.
+    pub(crate) fn private_count(&self) -> usize {
+        fn count(declarations: &[Declaration]) -> usize {
+            declarations
+                .iter()
+                .map(|d| {
+                    if d.is_public() {
+                        count(d.children())
+                    } else {
+                        1 + declaration_count(d.children())
+                    }
+                })
+                .sum()
+        }
+        self.hidden + count(&self.declarations)
+    }
+}
+
+/// Number of declarations, nested ones included.
+fn declaration_count(declarations: &[Declaration]) -> usize {
+    declarations
+        .iter()
+        .map(|d| 1 + declaration_count(d.children()))
+        .sum()
+}
+
+/// Remove private declarations, and return how many there were with members.
+fn remove_private(declarations: &mut Vec<Declaration>) -> usize {
+    let mut removed = 0;
+    declarations.retain_mut(|declaration| {
+        if !declaration.is_public() {
+            removed += 1 + declaration_count(declaration.children());
+            return false;
+        }
+        removed += declaration.children_mut().map_or(0, remove_private);
+        true
+    });
+    removed
 }
 
 /// Options for codemap extraction.
@@ -453,9 +731,11 @@ pub fn extract_codemap(
     };
 
     match result {
-        Ok((imports, declarations)) => {
-            codemap.imports = imports.into();
-            codemap.declarations = declarations.into();
+        Ok(extraction) => {
+            codemap.imports = extraction.imports.into();
+            codemap.declarations = extraction.declarations.into();
+            codemap.parse_error = extraction.parse_error;
+            codemap.hidden = extraction.hidden;
         }
         Err(e) => {
             codemap.parse_error = Some(e);

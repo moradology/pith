@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Represent and render directory structures with file metadata and selection markers.
+Represent directory structures with file metadata, and render them with box-drawing characters for `pith tree`. The indented tree in `pith context` is described in [output.md](output.md#file-tree-section).
 
 ## Types
 
@@ -16,14 +16,20 @@ pub enum NodeKind {
         size: u64,
         lines: Option<usize>,
     },
+    Symlink {
+        target: Option<PathBuf>,
+    },
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `extension` | `Option<String>` | File extension without dot, e.g., `"rs"`, `"tsx"` |
+| `extension` | `Option<String>` | Lowercase file extension without dot, e.g., `"rs"`, `"tsx"` |
 | `size` | `u64` | File size in bytes |
-| `lines` | `Option<usize>` | Line count, computed lazily on first access |
+| `lines` | `Option<usize>` | Line count, `None` for binary or unreadable files, or if not counted |
+| `target` | `Option<PathBuf>` | Where the link points, as stored in it; `None` if unreadable |
+
+`Symlink` is a link that was not followed.
 
 ### FileNode
 
@@ -32,47 +38,42 @@ pub struct FileNode {
     pub name: String,
     pub path: PathBuf,
     pub kind: NodeKind,
-    pub children: Vec<FileNode>,
+    children: Vec<FileNode>,
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `name` | `String` | File or directory name (not full path) |
-| `path` | `PathBuf` | Absolute or relative path from root |
-| `kind` | `NodeKind` | Whether this is a file or directory |
-| `children` | `Vec<FileNode>` | Child nodes, empty for files |
+| `path` | `PathBuf` | Path as displayed: the scan path plus the path below it, without a leading `./` |
+| `kind` | `NodeKind` | Whether this is a file, directory or symlink |
+| `children` | `Vec<FileNode>` | Child nodes, empty for files; read with `children()` |
 
 ## Functions
 
-### from_path
+### Constructors
 
 ```rust
-pub fn from_path(path: &Path) -> Result<FileNode, TreeError>
+pub fn directory(name: impl Into<String>, path: impl Into<PathBuf>) -> Self
+pub fn file(name: impl Into<String>, path: impl Into<PathBuf>, extension: Option<String>, size: u64, lines: Option<usize>) -> Self
+pub fn symlink(name: impl Into<String>, path: impl Into<PathBuf>, target: Option<PathBuf>) -> Self
+```
+
+They do not touch the filesystem. To read a tree from disk, use `build_tree` or `scan_tree` in [walker.md](walker.md).
+
+### add_child / children / sort_children
+
+```rust
+pub fn add_child(&mut self, child: FileNode)
+pub fn children(&self) -> &[FileNode]
+pub fn sort_children(&mut self)
 ```
 
 **Preconditions:**
-- `path` exists and is readable
+- `add_child`: `self.kind` is `Directory`
 
 **Postconditions:**
-- Returns `FileNode` with `kind` set appropriately
-- `children` is empty (not yet populated)
-
-**Errors:**
-- `TreeError::NotFound` if path doesn't exist
-- `TreeError::PermissionDenied` if unreadable
-
-### with_children
-
-```rust
-pub fn with_children(self, children: Vec<FileNode>) -> Self
-```
-
-**Preconditions:**
-- `self.kind` is `Directory`
-
-**Postconditions:**
-- Returns new `FileNode` with children set
+- `sort_children` sorts the whole tree recursively
 
 ### is_file / is_directory
 
@@ -82,38 +83,49 @@ pub fn is_directory(&self) -> bool
 ```
 
 **Postconditions:**
-- Returns `true` if kind matches, `false` otherwise
+- Returns `true` if kind matches, `false` otherwise; both are `false` for a symlink
+
+### Queries
+
+| Method | Returns |
+|--------|---------|
+| `files()` | All files, in rendering order |
+| `language()` | Detected language of a file |
+| `extension()`, `size()` | Of a file, else `None` |
+| `file_count()`, `directory_count()` | Totals; symlinks count as neither |
+| `depth()` | Levels below this node |
 
 ## Rendering
 
 ### render_tree
 
 ```rust
-pub fn render_tree(
-    root: &FileNode,
-    options: &RenderOptions,
-) -> String
+pub fn render_tree(root: &FileNode, options: &RenderOptions<'_>) -> String
 ```
+
+Children are rendered in the order they are stored. Trees from the walker are already sorted; call `sort_children` on one built by hand.
 
 ### RenderOptions
 
 ```rust
-pub struct RenderOptions {
+pub struct RenderOptions<'a> {
     pub show_size: bool,
     pub show_lines: bool,
     pub show_language: bool,
-    pub selected: HashSet<PathBuf>,
-    pub has_codemap: HashSet<PathBuf>,
+    pub selected: HashSet<&'a PathBuf>,
+    pub has_codemap: HashSet<&'a PathBuf>,
 }
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `show_size` | `bool` | `true` | Show file sizes |
-| `show_lines` | `bool` | `true` | Show line counts |
-| `show_language` | `bool` | `true` | Show detected language |
-| `selected` | `HashSet<PathBuf>` | empty | Paths to mark with `*` |
-| `has_codemap` | `HashSet<PathBuf>` | empty | Paths to mark with `+` |
+| `show_size` | `bool` | `false` | Show file sizes |
+| `show_lines` | `bool` | `false` | Show line counts |
+| `show_language` | `bool` | `false` | Show detected language |
+| `selected` | `HashSet<&PathBuf>` | empty | Paths to mark with `*` |
+| `has_codemap` | `HashSet<&PathBuf>` | empty | Paths to mark with `+` |
+
+`RenderOptions::with_metadata()` turns on all three `show_` flags, `minimal()` none. `PithResult::render_options()` fills in the markers; `pith tree` shows none.
 
 ### Box-Drawing Characters
 
@@ -126,29 +138,38 @@ pub struct RenderOptions {
 
 ### Rendering Rules
 
-1. **Directories first**: Sort children with directories before files
-2. **Alphabetical**: Within each group, sort alphabetically (case-insensitive)
+1. **Directories first**: Directories sort before files and symlinks
+2. **Alphabetical**: Within each group, ignoring case except to break ties
 3. **Markers**: Append ` *` for selected, ` +` for has-codemap, ` *+` for both
-4. **Metadata**: Show in brackets `[language, lines, size]` if enabled
+4. **Metadata**: Show in brackets `[language, lines, size]` if enabled, leaving out what is unknown
+5. **Symlinks**: Append ` -> target`
 
 ### Output Format
 
 **Without metadata:**
 ```
-src/
-├── lib.rs *+
-├── main.rs *
-└── utils/
-    └── helpers.rs +
+project/
+├── src/
+│   ├── utils/
+│   │   └── helpers.rs
+│   ├── lib.rs
+│   └── main.rs
+├── tests/
+│   └── integration.rs
+└── Cargo.toml
 ```
 
 **With metadata:**
 ```
-src/
-├── lib.rs [rust, 245 lines, 2.3KB] *+
-├── main.rs [rust, 89 lines, 1.1KB] *
-└── utils/
-    └── helpers.rs [rust, 42 lines, 512B] +
+project/
+├── src/
+│   ├── utils/
+│   │   └── helpers.rs [rust, 8 lines, 156B]
+│   ├── lib.rs [rust, 33 lines, 715B]
+│   └── main.rs [rust, 6 lines, 112B]
+├── tests/
+│   └── integration.rs [rust, 10 lines, 141B]
+└── Cargo.toml [4 lines, 62B]
 ```
 
 ### Size Formatting
@@ -163,65 +184,52 @@ src/
 
 ### Empty Directory
 ```
-empty_dir/
+empty/
 ```
 
 ### Single File at Root
 ```
-file.rs [rust, 10 lines, 128B]
+main.rs [rust, 6 lines, 112B]
 ```
 
-### Deep Nesting
+### Current Directory as Root
+The root line is `./`.
+
+### Symlinks and Binary Files
 ```
-a/
-└── b/
-    └── c/
-        └── d/
-            └── file.rs
+├── bin.rs [rust, 9B]
+├── dangling -> nowhere
+├── link -> sub
 ```
 
 ### Special Characters in Names
-- Spaces: Render as-is
-- Unicode: Render as-is
-- Control characters: Replace with `?`
+Rendered as-is; invalid UTF-8 is replaced.
 
 ## Sorting Algorithm
 
 ```rust
-fn sort_children(children: &mut [FileNode]) {
-    children.sort_by(|a, b| {
-        match (&a.kind, &b.kind) {
-            (NodeKind::Directory, NodeKind::File { .. }) => Ordering::Less,
-            (NodeKind::File { .. }, NodeKind::Directory) => Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        }
-    });
-}
+self.children
+    .sort_by_cached_key(|c| (!c.is_directory(), c.name.to_lowercase(), c.name.clone()));
 ```
 
 ## Examples
 
 ### Input
 ```rust
-let root = FileNode {
-    name: "project".into(),
-    path: "project".into(),
-    kind: NodeKind::Directory,
-    children: vec![
-        FileNode { name: "src".into(), kind: NodeKind::Directory, children: vec![
-            FileNode { name: "main.rs".into(), kind: NodeKind::File { extension: Some("rs".into()), size: 1100, lines: Some(89) }, children: vec![] },
-            FileNode { name: "lib.rs".into(), kind: NodeKind::File { extension: Some("rs".into()), size: 2300, lines: Some(245) }, children: vec![] },
-        ], ..},
-        FileNode { name: "Cargo.toml".into(), kind: NodeKind::File { extension: Some("toml".into()), size: 512, lines: Some(25) }, children: vec![] },
-    ],
-};
+let mut src = FileNode::directory("src", "project/src");
+src.add_child(FileNode::file("main.rs", "project/src/main.rs", Some("rs".into()), 1126, Some(89)));
+src.add_child(FileNode::file("lib.rs", "project/src/lib.rs", Some("rs".into()), 2355, Some(245)));
 
+let mut root = FileNode::directory("project", "project");
+root.add_child(src);
+root.add_child(FileNode::file("Cargo.toml", "project/Cargo.toml", Some("toml".into()), 512, Some(25)));
+root.sort_children();
+
+let (lib, main) = (PathBuf::from("project/src/lib.rs"), PathBuf::from("project/src/main.rs"));
 let options = RenderOptions {
-    show_size: true,
-    show_lines: true,
-    show_language: true,
-    selected: ["project/src/main.rs", "project/src/lib.rs"].into_iter().map(PathBuf::from).collect(),
-    has_codemap: ["project/src/lib.rs"].into_iter().map(PathBuf::from).collect(),
+    selected: [&lib, &main].into(),
+    has_codemap: [&lib].into(),
+    ..RenderOptions::with_metadata()
 };
 ```
 
@@ -231,5 +239,5 @@ project/
 ├── src/
 │   ├── lib.rs [rust, 245 lines, 2.3KB] *+
 │   └── main.rs [rust, 89 lines, 1.1KB] *
-└── Cargo.toml [toml, 25 lines, 512B]
+└── Cargo.toml [25 lines, 512B]
 ```

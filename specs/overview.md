@@ -6,10 +6,11 @@ Pith generates optimized context representations of codebases for LLM consumptio
 
 ## Core Principles
 
-1. **Functional first**: Data pipelines, streaming iterators, pure functions
-2. **Lazy evaluation**: Parse files only when needed
-3. **Parallel processing**: Use rayon for multi-core extraction
-4. **Token-aware**: All output includes token counts for budget management
+1. **Functional first**: Data pipelines, pure functions
+2. **Read only what is needed**: Files without a supported language are read only to count lines, or when selected
+3. **Parallel processing**: Use rayon for multi-core extraction and token counting
+4. **Token-aware**: Output includes its exact token count and can be fitted to a budget
+5. **No false impressions**: Skipped source files, parse errors and budget cuts are stated
 
 ## Data Flow
 
@@ -18,14 +19,20 @@ Directory Path
       │
       ▼
 ┌─────────────┐
-│   Walker    │  Streaming iterator over files
+│   Walker    │  Sorted file tree with line counts
 │  (ignore)   │  Respects .gitignore, .pithignore
 └─────────────┘
       │
       ▼
 ┌─────────────┐
+│   Select    │  Match files against --select patterns
+│  (globset)  │
+└─────────────┘
+      │
+      ▼
+┌─────────────┐
 │   Filter    │  Blocklist → Allowlist → Heuristics
-│             │  Skip binaries, minified, generated
+│             │  Skip binary, minified, generated
 └─────────────┘
       │
       ▼
@@ -36,91 +43,101 @@ Directory Path
       │
       ▼
 ┌─────────────┐
-│   Output    │  XML-style or JSON
-│  Formatter  │  Tree, codemaps, token counts
+│   Output    │  Compact text, fitted to a budget, or JSON
+│  Formatter  │  Tree, codemaps, selected files, token counts
 └─────────────┘
       │
       ▼
     stdout
 ```
 
+Skipped files and unmatched patterns go to stderr.
+
 ## Module Dependency Graph
 
-```
-tokens.rs ──────────────────────────────────┐
-    │                                       │
-filter.rs ◄─────────────────────────────────┤
-    │                                       │
-tree.rs ────────────────────────────────────┤
-    │                                       │
-walker.rs ◄── tree.rs                       │
-    │                                       │
-codemap/                                    │
-├── mod.rs ◄── tokens.rs                    │
-├── rust.rs                                 │
-├── typescript.rs                           │
-├── javascript.rs                           │
-├── python.rs                               │
-└── go.rs                                   │
-    │                                       │
-output.rs ◄── tree.rs, codemap/mod.rs       │
-    │                                       │
-builder.rs ◄── walker.rs, filter.rs,        │
-              codemap/, output.rs ──────────┘
-    │
-lib.rs (re-exports)
-    │
-bin/pith.rs (CLI)
-```
+| Module | Uses | Role |
+|--------|------|------|
+| `tokens.rs` | | Token counting |
+| `filter.rs` | | Languages, blocklist, heuristics |
+| `tree.rs` | filter | `FileNode`, box-drawing tree |
+| `walker.rs` | filter, tree | Directory traversal |
+| `codemap/` | filter | Extraction: `mod.rs`, `rust.rs`, `typescript.rs`, `javascript.rs`, `python.rs`, `go.rs` |
+| `render.rs` | codemap, filter, tree | Compact text for one codemap or the tree |
+| `budget.rs` | codemap, render, tokens | Choose the detail of each codemap |
+| `output.rs` | budget, codemap, render, tokens, tree | Assemble text or JSON |
+| `errors.rs` | codemap, filter, output, walker | `PithError`, exit codes |
+| `select.rs` | errors, tree, walker | `--select` patterns |
+| `builder.rs` | all of the above except budget and render | `Pith` builder |
+| `lib.rs` | | Re-exports |
+| `bin/pith.rs` | | CLI |
+
+`budget`, `render` and `select` are private modules.
 
 ## Key Types
 
 ### FileNode (tree.rs)
-Represents a file or directory in the tree structure.
+Represents a file, directory or symlink in the tree structure.
 
 ### Codemap (codemap/mod.rs)
 Extracted API surface of a source file: imports, declarations with signatures, visibility, line locations.
 
 ### Declaration (codemap/mod.rs)
-A single extracted item: function, struct, enum, trait, type alias, or const.
+A single extracted item: function, struct, enum, trait, impl, type alias, const, interface, class or module.
+
+### PithResult (builder.rs)
+What `Pith::build` returns: tree, codemaps, selected files, skipped files and unmatched patterns, all in tree order.
 
 ## Processing Model
 
-### Streaming
-- `walk()` returns `impl Iterator<Item = WalkEntry>`
-- Files processed one at a time, memory-efficient
-- No full tree held in memory
+### Tree First
+- `scan_tree()` walks the directory and builds the full, sorted tree in memory
+- `walk()` is the streaming alternative for library users: `impl Iterator<Item = Result<WalkEntry, WalkError>>`
 
 ### Parallelism
-- Use `par_bridge()` from rayon for parallel codemap extraction
-- Each file parsed independently
-- Results collected into final output
+- Files are read and parsed with rayon's `par_iter()`, each independently
+- Results are collected in tree order, so output is deterministic
+- Extraction threads reserve 64 MB stacks, for deeply nested source
 
 ### Error Handling
-- Parse failures become placeholders, not errors
+- Parse failures are recorded in the codemap, not returned as errors
+- Files that cannot be used are reported as skipped
 - Propagate with `?`, no catch-all handlers
 - Module-specific error types via `thiserror`
 
 ## API Styles
 
-### Function Composition
+### Functions
 ```rust
-walk(path)
-    .filter(is_supported)
-    .filter(passes_heuristics)
-    .par_bridge()
-    .filter_map(|f| extract_codemap(&f).ok())
-    .collect::<Vec<_>>()
+let codemaps = extract_from_path("./project", &ExtractOptions::default())?;
+let rust = extract_languages("./project", &[Language::Rust], &ExtractOptions::with_docs())?;
+let tree = tree_from_path("./project")?;
 ```
 
-### Builder (convenience wrapper)
+### Builder
 ```rust
-Pith::new(path)
-    .languages(&["rust", "typescript"])
+let result = Pith::new("./project")
+    .languages(&[Language::Rust, Language::TypeScript])
     .include_docs(true)
-    .extract()
-    .to_json()
+    .select(["src/api/*.rs"])
+    .build()?;
+
+println!("{}", result.format(&OutputOptions::full_context()));
 ```
+
+| Method | Default | Description |
+|--------|---------|-------------|
+| `languages` | all | Languages to extract |
+| `include_docs` | `false` | Extract doc comments |
+| `include_private` | `true` | Extract private items |
+| `select` | none | Files to include in full |
+| `encoding` | `Cl100kBase` | Encoding for token counts |
+| `include_hidden` | `false` | List hidden files |
+| `max_depth` | unlimited | Directory depth |
+| `count_lines` | `true` | Count lines of every file |
+
+Finish with `build()`, `extract()` (codemaps only), `tree()` or `count_tokens()`.
+
+`result.total_tokens()` is the total `pith context` prints for the same options. Note that the builder includes private items by default and the CLI does not.
 
 ## Output Modes
 
@@ -128,9 +145,10 @@ Pith::new(path)
 |---------|--------|
 | `pith tree <PATH>` | File tree with metadata |
 | `pith codemap <PATH>` | Extracted API signatures |
-| `pith context <PATH>` | Full context (tree + codemaps) |
-| `pith tokens <PATH>` | Token counts per file |
-| `pith languages` | Supported extractors |
+| `pith context <PATH>` | Full context (tree + codemaps + selected files) |
+| `pith tokens <PATH>` | Token counts |
+| `pith languages` | Supported languages |
+| `pith completions <SHELL>` | Shell completions |
 
 ## Token Counting
 
@@ -138,12 +156,15 @@ Uses tiktoken-rs with configurable encoding:
 - `cl100k_base` (default): GPT-4, ChatGPT
 - `o200k_base`: GPT-4o
 
-Fallback to `len / 4` if tiktoken unavailable.
+Fallback to `len / 4`, rounded up, if tiktoken unavailable.
 
 ## Ignore Patterns
 
-Priority order:
-1. `.gitignore` (handled by `ignore` crate)
-2. `.git/info/exclude`
-3. Global gitignore
-4. `.pithignore` (pith-specific exclusions)
+Priority order, highest first:
+1. `.pithignore` (pith-specific, any directory)
+2. `.ignore`
+3. `.gitignore`
+4. `.git/info/exclude`
+5. Global gitignore
+
+All handled by the `ignore` crate.

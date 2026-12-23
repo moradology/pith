@@ -1,21 +1,18 @@
 //! Pith CLI - Generate optimized codebase context for LLMs.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
+use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
-use glob::Pattern;
-use pith::codemap::{extract_codemap, ExtractOptions};
 use pith::errors::{exit_code, PithError};
-use pith::filter::{detect_language, should_process, FilterResult, Language};
-use pith::output::{format_output, OutputFormat, OutputOptions, SelectedFile};
-use pith::tokens::{count_tokens_with_encoding, Encoding};
+use pith::filter::Language;
+use pith::output::{format_tree_json, OutputFormat, OutputOptions};
+use pith::tokens::Encoding;
 use pith::tree::{render_tree, RenderOptions};
-use pith::walker::{build_tree_with_options, walk, WalkOptions};
-use rayon::prelude::*;
+use pith::walker::{scan_tree, WalkOptions};
+use pith::{Pith, PithResult, SkippedFile};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -43,7 +40,7 @@ enum Commands {
         #[arg(long)]
         no_metadata: bool,
 
-        /// Include hidden files and directories
+        /// Include hidden files and directories (never .git)
         #[arg(long)]
         include_hidden: bool,
 
@@ -74,7 +71,7 @@ enum Commands {
         #[arg(long, default_value = "cl100k")]
         encoding: EncodingArg,
 
-        /// Filter to specific language(s)
+        /// Filter to specific language(s); typescript includes tsx, javascript includes jsx
         #[arg(long, value_delimiter = ',')]
         lang: Vec<LanguageArg>,
     },
@@ -101,16 +98,22 @@ enum Commands {
         #[arg(long, default_value = "cl100k")]
         encoding: EncodingArg,
 
-        /// Select files for full content inclusion
-        #[arg(long)]
+        /// Include the full content of matching text files. Takes a path or a glob,
+        /// relative to PATH or as displayed; `*` does not match `/`, `**` does, and a
+        /// leading `!` excludes. Can be repeated
+        #[arg(long, value_name = "PATTERN")]
         select: Vec<String>,
 
-        /// Filter to specific language(s)
+        /// Reduce detail until the output fits this many tokens, least important files first
+        #[arg(long, value_name = "TOKENS", conflicts_with = "json")]
+        budget: Option<usize>,
+
+        /// Filter to specific language(s); typescript includes tsx, javascript includes jsx
         #[arg(long, value_delimiter = ',')]
         lang: Vec<LanguageArg>,
     },
 
-    /// Count tokens for files
+    /// Count tokens for text files, except lock files and *.min.*
     Tokens {
         /// Root directory or file to count
         #[arg(default_value = ".")]
@@ -146,11 +149,15 @@ enum Commands {
 
 #[derive(Clone, ValueEnum)]
 enum LanguageArg {
+    #[value(alias = "rs")]
     Rust,
+    #[value(alias = "ts")]
     Typescript,
     Tsx,
+    #[value(alias = "js")]
     Javascript,
     Jsx,
+    #[value(alias = "py")]
     Python,
     Go,
 }
@@ -186,9 +193,17 @@ impl From<LanguageArg> for Language {
 
 fn main() {
     let cli = Cli::parse();
-    let json_output = json_flag(&cli.command);
+    let json = json_flag(&cli.command);
 
-    let result = match cli.command {
+    if let Err(e) = run(cli.command).and_then(|output| write_stdout(&output)) {
+        report(json, "error", &e.to_string());
+        std::process::exit(exit_code(&e));
+    }
+}
+
+/// Run a command and return what to print on stdout.
+fn run(command: Commands) -> Result<String, PithError> {
+    match command {
         Commands::Tree {
             path,
             json,
@@ -203,14 +218,20 @@ fn main() {
             include_private,
             encoding,
             lang,
-        } => run_codemap(
-            path,
-            json,
-            include_docs,
-            include_private,
-            encoding.into(),
-            lang,
-        ),
+        } => {
+            let result = Pith::new(&path)
+                .languages(&languages(lang))
+                .include_docs(include_docs)
+                .include_private(include_private)
+                .encoding(encoding.into())
+                .count_lines(false)
+                .build()?;
+            let options = OutputOptions {
+                public_only: !include_private,
+                ..OutputOptions::codemap_only()
+            };
+            render(path, &result, options, json)
+        }
         Commands::Context {
             path,
             json,
@@ -218,16 +239,23 @@ fn main() {
             include_private,
             encoding,
             select,
+            budget,
             lang,
-        } => run_context(
-            path,
-            json,
-            include_docs,
-            include_private,
-            encoding.into(),
-            select,
-            lang,
-        ),
+        } => {
+            let result = Pith::new(&path)
+                .languages(&languages(lang))
+                .include_docs(include_docs)
+                .include_private(include_private)
+                .select(select)
+                .encoding(encoding.into())
+                .build()?;
+            let options = OutputOptions {
+                public_only: !include_private,
+                budget,
+                ..OutputOptions::full_context()
+            };
+            render(path, &result, options, json)
+        }
         Commands::Tokens {
             path,
             json,
@@ -236,41 +264,113 @@ fn main() {
         } => run_tokens(path, json, encoding.into(), per_file),
         Commands::Languages { json } => run_languages(json),
         Commands::Completions { shell } => {
-            generate(shell, &mut Cli::command(), "pith", &mut std::io::stdout());
-            Ok(())
+            let mut script = Vec::new();
+            generate(shell, &mut Cli::command(), "pith", &mut script);
+            Ok(String::from_utf8_lossy(&script).into_owned())
         }
-    };
-
-    if let Err(e) = result {
-        if json_output {
-            #[derive(Serialize)]
-            struct ErrorOutput {
-                error: String,
-            }
-
-            let payload = ErrorOutput {
-                error: e.to_string(),
-            };
-
-            let json = serde_json::to_string(&payload)
-                .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_string());
-            eprintln!("{json}");
-        } else {
-            eprintln!("error: {}", e);
-        }
-        std::process::exit(exit_code(&e));
     }
+}
+
+/// Print to stdout. A reader that stops early, such as `head`, is not an error.
+fn write_stdout(output: &str) -> Result<(), PithError> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(output.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Print a one-line message to stderr, as JSON if the output is JSON.
+fn report(json: bool, level: &str, message: &str) {
+    let line = if json {
+        serde_json::json!({ level: message }).to_string()
+    } else {
+        format!("{level}: {message}")
+    };
+    // Nothing useful can be done if stderr is closed.
+    writeln!(io::stderr(), "{line}").ok();
+}
+
+/// Summarize the files missing from the output in one line.
+fn report_skipped(json: bool, skipped: &[SkippedFile]) {
+    const SHOWN: usize = 3;
+
+    if skipped.is_empty() {
+        return;
+    }
+    let mut by_reason: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for file in skipped {
+        by_reason
+            .entry(file.reason.to_string())
+            .or_default()
+            .push(file.path.display().to_string());
+    }
+    let reasons: Vec<String> = by_reason
+        .into_iter()
+        .map(|(reason, paths)| {
+            let mut list = paths[..paths.len().min(SHOWN)].join(", ");
+            if paths.len() > SHOWN {
+                list.push_str(&format!(", +{} more", paths.len() - SHOWN));
+            }
+            format!("{reason} ({list})")
+        })
+        .collect();
+    let plural = if skipped.len() == 1 { "" } else { "s" };
+    let message = format!(
+        "skipped {} path{plural}: {}",
+        skipped.len(),
+        reasons.join("; ")
+    );
+    report(json, "warning", &message);
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String, PithError> {
+    let mut json = serde_json::to_string_pretty(value).map_err(io::Error::from)?;
+    json.push('\n');
+    Ok(json)
+}
+
+fn languages(args: Vec<LanguageArg>) -> Vec<Language> {
+    args.into_iter().map(Language::from).collect()
 }
 
 fn json_flag(cmd: &Commands) -> bool {
     match cmd {
-        Commands::Tree { json, .. } => *json,
-        Commands::Codemap { json, .. } => *json,
-        Commands::Context { json, .. } => *json,
-        Commands::Tokens { json, .. } => *json,
-        Commands::Languages { json } => *json,
+        Commands::Tree { json, .. }
+        | Commands::Codemap { json, .. }
+        | Commands::Context { json, .. }
+        | Commands::Tokens { json, .. }
+        | Commands::Languages { json } => *json,
         Commands::Completions { .. } => false,
     }
+}
+
+// --- Codemap and context commands ---
+
+fn render(
+    path: PathBuf,
+    result: &PithResult,
+    options: OutputOptions,
+    json: bool,
+) -> Result<String, PithError> {
+    report_skipped(json, &result.skipped);
+    for pattern in &result.unmatched_selects {
+        let message = format!("--select '{pattern}' matched no text file");
+        report(json, "warning", &message);
+    }
+    if result.codemaps.is_empty() && result.selected_files.is_empty() {
+        return Err(PithError::NoFilesFound(path));
+    }
+
+    let format = if json {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Xml
+    };
+    Ok(result.format(&OutputOptions { format, ..options }))
 }
 
 // --- Languages command ---
@@ -281,7 +381,7 @@ struct LanguageInfo {
     extensions: Vec<String>,
 }
 
-fn run_languages(json: bool) -> Result<(), PithError> {
+fn run_languages(json: bool) -> Result<String, PithError> {
     let languages: Vec<LanguageInfo> = Language::all()
         .iter()
         .map(|lang| LanguageInfo {
@@ -295,22 +395,18 @@ fn run_languages(json: bool) -> Result<(), PithError> {
         .collect();
 
     if json {
-        #[derive(Serialize)]
-        struct Output {
-            languages: Vec<LanguageInfo>,
-        }
-        let output = Output { languages };
-        let json = serde_json::to_string_pretty(&output)
-            .map_err(|e| PithError::Io(std::io::Error::other(e.to_string())))?;
-        println!("{json}");
-    } else {
-        println!("Supported languages:");
-        for lang in &languages {
-            println!("  {:12} {}", lang.name, lang.extensions.join(", "));
-        }
+        return to_json(&serde_json::json!({ "languages": languages }));
     }
 
-    Ok(())
+    let mut output = String::from("Supported languages:\n");
+    for lang in &languages {
+        output.push_str(&format!(
+            "  {:12} {}\n",
+            lang.name,
+            lang.extensions.join(", ")
+        ));
+    }
+    Ok(output)
 }
 
 // --- Tokens command ---
@@ -320,56 +416,19 @@ fn run_tokens(
     json: bool,
     encoding: Encoding,
     per_file: bool,
-) -> Result<(), PithError> {
-    if !path.exists() {
-        return Err(PithError::PathNotFound(path));
+) -> Result<String, PithError> {
+    let counts = Pith::new(&path).encoding(encoding).count_tokens()?;
+    report_skipped(json, &counts.skipped);
+    if counts.files.is_empty() {
+        let message = format!("no text files found in {}", path.display());
+        report(json, "warning", &message);
     }
 
-    let mut file_tokens: BTreeMap<PathBuf, usize> = BTreeMap::new();
-
-    if path.is_file() {
-        let content = fs::read_to_string(&path)?;
-        let count = count_tokens_with_encoding(&content, encoding);
-        file_tokens.insert(path.clone(), count);
-    } else {
-        // Collect file paths for parallel processing
-        let paths: Vec<PathBuf> = walk(&path)
-            .filter_map(|e| e.ok())
-            .filter(|e| e.is_file)
-            .map(|e| e.path)
-            .collect();
-
-        file_tokens = paths
-            .par_iter()
-            .filter_map(|entry_path| {
-                use std::io::Read;
-
-                let mut file = std::fs::File::open(entry_path).ok()?;
-
-                let mut first_kb = [0u8; 1024];
-                let n = file.read(&mut first_kb).ok()?;
-
-                match should_process(entry_path, Some(&first_kb[..n])) {
-                    FilterResult::Accept(_) => {}
-                    FilterResult::Reject(_) => return None,
-                }
-
-                let mut content = String::new();
-                content.push_str(std::str::from_utf8(&first_kb[..n]).ok()?);
-                file.read_to_string(&mut content).ok()?;
-
-                let count = count_tokens_with_encoding(&content, encoding);
-
-                let relative = entry_path
-                    .strip_prefix(&path)
-                    .unwrap_or(entry_path)
-                    .to_path_buf();
-                Some((relative, count))
-            })
-            .collect();
-    }
-
-    let total: usize = file_tokens.values().sum();
+    let total = counts.total();
+    let files = counts
+        .files
+        .into_iter()
+        .map(|(path, tokens)| (path.display().to_string(), tokens));
 
     if json {
         #[derive(Serialize)]
@@ -380,38 +439,21 @@ fn run_tokens(
             files: Option<BTreeMap<String, usize>>,
         }
 
-        let files = if per_file {
-            Some(
-                file_tokens
-                    .into_iter()
-                    .map(|(k, v)| (k.display().to_string(), v))
-                    .collect(),
-            )
-        } else {
-            None
-        };
-
-        let output = Output {
+        return to_json(&Output {
             total,
             encoding: encoding.to_string(),
-            files,
-        };
-        let json = serde_json::to_string_pretty(&output)
-            .map_err(|e| PithError::Io(std::io::Error::other(e.to_string())))?;
-        println!("{json}");
-    } else {
-        use std::io::{BufWriter, Write};
-        let stdout = std::io::stdout();
-        let mut out = BufWriter::new(stdout.lock());
-        if per_file {
-            for (file, count) in &file_tokens {
-                writeln!(out, "{}: {} tokens", file.display(), count).ok();
-            }
-        }
-        writeln!(out, "Total: {} tokens", total).ok();
+            files: per_file.then(|| files.collect()),
+        });
     }
 
-    Ok(())
+    let mut output = String::new();
+    if per_file {
+        for (file, tokens) in files {
+            output.push_str(&format!("{file}: {tokens} tokens\n"));
+        }
+    }
+    output.push_str(&format!("Total: {total} tokens\n"));
+    Ok(output)
 }
 
 // --- Tree command ---
@@ -422,302 +464,23 @@ fn run_tree(
     no_metadata: bool,
     include_hidden: bool,
     max_depth: Option<usize>,
-) -> Result<(), PithError> {
-    if !path.exists() {
-        return Err(PithError::PathNotFound(path));
-    }
-
-    let walk_opts = WalkOptions {
+) -> Result<String, PithError> {
+    let options = WalkOptions {
         max_depth,
         include_hidden,
-        ..Default::default()
+        count_lines: !no_metadata,
+        ..WalkOptions::default()
     };
-
-    let tree = build_tree_with_options(&path, &walk_opts)
-        .map_err(|e| PithError::Io(std::io::Error::other(e.to_string())))?;
+    let scan = scan_tree(&path, &options)?;
+    report_skipped(json, &scan.skipped());
 
     if json {
-        // Use serde to serialize the tree
-        let json = serde_json::to_string_pretty(&tree_to_json(&tree))
-            .map_err(|e| PithError::Io(std::io::Error::other(e.to_string())))?;
-        println!("{json}");
+        return Ok(format_tree_json(&scan.tree) + "\n");
+    }
+    let options = if no_metadata {
+        RenderOptions::minimal()
     } else {
-        let render_opts = RenderOptions {
-            show_size: !no_metadata,
-            show_lines: !no_metadata,
-            show_language: !no_metadata,
-            ..Default::default()
-        };
-        print!("{}", render_tree(&tree, &render_opts));
-    }
-
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct JsonTreeNode {
-    name: String,
-    path: String,
-    kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    extension: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    size: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lines: Option<usize>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    children: Vec<JsonTreeNode>,
-}
-
-fn tree_to_json(node: &pith::tree::FileNode) -> JsonTreeNode {
-    use pith::tree::NodeKind;
-
-    let (kind, extension, size, lines) = match &node.kind {
-        NodeKind::Directory => ("directory".to_string(), None, None, None),
-        NodeKind::File {
-            extension,
-            size,
-            lines,
-        } => ("file".to_string(), extension.clone(), Some(*size), *lines),
+        RenderOptions::with_metadata()
     };
-
-    JsonTreeNode {
-        name: node.name.clone(),
-        path: node.path.display().to_string(),
-        kind,
-        extension,
-        size,
-        lines,
-        children: node.children().iter().map(tree_to_json).collect(),
-    }
-}
-
-// --- Codemap command ---
-
-fn run_codemap(
-    path: PathBuf,
-    json: bool,
-    include_docs: bool,
-    include_private: bool,
-    encoding: Encoding,
-    lang_filter: Vec<LanguageArg>,
-) -> Result<(), PithError> {
-    if !path.exists() {
-        return Err(PithError::PathNotFound(path));
-    }
-
-    let lang_set: Vec<Language> = lang_filter.into_iter().map(|l| l.into()).collect();
-
-    let extract_opts = ExtractOptions {
-        include_docs,
-        include_private,
-    };
-
-    let mut codemaps = Vec::new();
-
-    for entry in walk(&path).flatten() {
-        if !entry.is_file {
-            continue;
-        }
-
-        let entry_path = entry.path.as_path();
-
-        let lang = match detect_language(entry_path) {
-            Some(l) => l,
-            None => continue,
-        };
-
-        // Apply language filter if specified
-        if !lang_set.is_empty() && !lang_set.contains(&lang) {
-            continue;
-        }
-
-        // Check heuristics on first 1KB
-        let mut file = match std::fs::File::open(entry_path) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-
-        let mut first_kb = [0u8; 1024];
-        let n = {
-            use std::io::Read;
-            match file.read(&mut first_kb) {
-                Ok(n) => n,
-                Err(_) => continue,
-            }
-        };
-
-        match should_process(entry_path, Some(&first_kb[..n])) {
-            FilterResult::Accept(_) => {}
-            FilterResult::Reject(_) => continue,
-        }
-
-        let mut content = String::new();
-        let prefix = match std::str::from_utf8(&first_kb[..n]) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        content.push_str(prefix);
-        if file.read_to_string(&mut content).is_err() {
-            continue;
-        }
-
-        let codemap = extract_codemap(entry_path, &content, lang, &extract_opts);
-        codemaps.push(codemap);
-    }
-
-    if codemaps.is_empty() {
-        return Err(PithError::NoFilesFound(path));
-    }
-
-    let output_opts = OutputOptions {
-        format: if json {
-            OutputFormat::Json
-        } else {
-            OutputFormat::Xml
-        },
-        include_tree: false,
-        include_codemaps: true,
-        include_selected_files: false,
-        include_summary: true,
-        public_only: !include_private,
-    };
-
-    let output = format_output(None, &codemaps, &[], &output_opts, encoding);
-    print!("{}", output);
-
-    Ok(())
-}
-
-// --- Context command ---
-
-fn run_context(
-    path: PathBuf,
-    json: bool,
-    include_docs: bool,
-    include_private: bool,
-    encoding: Encoding,
-    select_patterns: Vec<String>,
-    lang_filter: Vec<LanguageArg>,
-) -> Result<(), PithError> {
-    if !path.exists() {
-        return Err(PithError::PathNotFound(path));
-    }
-
-    let lang_set: Vec<Language> = lang_filter.into_iter().map(|l| l.into()).collect();
-
-    // Build the file tree
-    let tree = build_tree_with_options(&path, &WalkOptions::default())
-        .map_err(|e| PithError::Io(std::io::Error::other(e.to_string())))?;
-
-    let extract_opts = ExtractOptions {
-        include_docs,
-        include_private,
-    };
-
-    // Compile glob patterns
-    let patterns: Vec<Pattern> = select_patterns
-        .iter()
-        .filter_map(|p| Pattern::new(p).ok())
-        .collect();
-
-    let mut codemaps = Vec::new();
-    let mut selected_files = Vec::new();
-
-    for entry in walk(&path).flatten() {
-        if !entry.is_file {
-            continue;
-        }
-
-        let entry_path = entry.path.as_path();
-
-        let relative = entry_path.strip_prefix(&path).unwrap_or(entry_path);
-        let relative_str = relative.to_string_lossy();
-
-        // Check if file matches any select pattern
-        let is_selected = patterns.iter().any(|p| p.matches(&relative_str));
-
-        // Check language
-        let lang = detect_language(entry_path);
-
-        // Check heuristics on first 1KB (binary/minified/generated)
-        let mut file = match std::fs::File::open(entry_path) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-
-        let mut first_kb = [0u8; 1024];
-        let n = {
-            use std::io::Read;
-            match file.read(&mut first_kb) {
-                Ok(n) => n,
-                Err(_) => continue,
-            }
-        };
-
-        match should_process(entry_path, Some(&first_kb[..n])) {
-            FilterResult::Accept(_) => {}
-            FilterResult::Reject(_) => continue,
-        }
-
-        // Read full content (reuse already-read prefix)
-        let mut content = String::new();
-        let prefix = match std::str::from_utf8(&first_kb[..n]) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        content.push_str(prefix);
-        if file.read_to_string(&mut content).is_err() {
-            continue;
-        }
-
-        // Extract codemap if it's a supported language
-        if let Some(lang) = lang {
-            // Apply language filter if specified
-            if lang_set.is_empty() || lang_set.contains(&lang) {
-                let codemap = extract_codemap(entry_path, &content, lang, &extract_opts);
-                codemaps.push(codemap);
-            }
-        }
-
-        // Add to selected files if it matches patterns
-        if is_selected {
-            let lines = content.lines().count();
-            let tokens = count_tokens_with_encoding(&content, encoding);
-            selected_files.push(SelectedFile {
-                path: entry_path.to_path_buf(),
-                content,
-                lines,
-                tokens,
-            });
-        }
-    }
-
-    if codemaps.is_empty() {
-        return Err(PithError::NoFilesFound(path));
-    }
-
-    let output_opts = OutputOptions {
-        format: if json {
-            OutputFormat::Json
-        } else {
-            OutputFormat::Xml
-        },
-        include_tree: true,
-        include_codemaps: true,
-        include_selected_files: !selected_files.is_empty(),
-        include_summary: true,
-        public_only: !include_private,
-    };
-
-    let output = format_output(
-        Some(&tree),
-        &codemaps,
-        &selected_files,
-        &output_opts,
-        encoding,
-    );
-    print!("{}", output);
-
-    Ok(())
+    Ok(render_tree(&scan.tree, &options))
 }

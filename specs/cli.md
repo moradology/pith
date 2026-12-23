@@ -3,22 +3,25 @@
 ## Overview
 
 ```
-pith - Generate optimized codebase context for LLMs
+Generate optimized codebase context for LLMs
 
-USAGE:
-    pith <COMMAND> [OPTIONS]
+Usage: pith <COMMAND>
 
-COMMANDS:
-    tree       Display file tree with metadata
-    codemap    Extract API signatures from source files
-    context    Generate full context (tree + codemaps)
-    tokens     Count tokens for files
-    languages  Show supported languages
+Commands:
+  tree         Display file tree with metadata
+  codemap      Extract API signatures from source files
+  context      Generate full context (tree + codemaps)
+  tokens       Count tokens for text files, except lock files and *.min.*
+  languages    Show supported languages
+  completions  Generate shell completions
+  help         Print this message or the help of the given subcommand(s)
 
-OPTIONS:
-    -h, --help       Print help
-    -V, --version    Print version
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
 ```
+
+`PATH` is a directory or a single file. In the text of `codemap` and `context`, paths are relative to it, and the first section names it: `pith codemap project` prints `<codemaps root="project">` and `## src/lib.rs`. A single file is shown by its path as given: `pith codemap project/src/lib.rs` prints `## project/src/lib.rs`. In JSON, `pith tokens` and warnings, paths are the scan path plus the path below it, without a leading `./`: `project/src/lib.rs`.
 
 ## Commands
 
@@ -27,17 +30,17 @@ OPTIONS:
 Display file tree with optional metadata.
 
 ```
-pith tree [PATH] [OPTIONS]
+Usage: pith tree [OPTIONS] [PATH]
 
-ARGS:
-    <PATH>    Root directory to scan [default: .]
+Arguments:
+  [PATH]  Root directory to scan [default: .]
 
-OPTIONS:
-    --json              Output as JSON
-    --no-metadata       Hide file sizes and line counts
-    --include-hidden    Include hidden files and directories
-    --max-depth <N>     Maximum directory depth
-    -h, --help          Print help
+Options:
+      --json                   Output as JSON
+      --no-metadata            Hide file sizes and line counts
+      --include-hidden         Include hidden files and directories (never .git)
+      --max-depth <MAX_DEPTH>  Maximum directory depth
+  -h, --help                   Print help
 ```
 
 **Examples:**
@@ -60,19 +63,22 @@ pith tree ./project --include-hidden
 ```
 project/
 ├── src/
-│   ├── lib.rs [rust, 245 lines, 2.3KB]
-│   └── main.rs [rust, 89 lines, 1.1KB]
-└── Cargo.toml [toml, 25 lines, 512B]
+│   ├── utils/
+│   │   └── helpers.rs [rust, 8 lines, 156B]
+│   ├── lib.rs [rust, 33 lines, 715B]
+│   └── main.rs [rust, 6 lines, 112B]
+├── tests/
+│   └── integration.rs [rust, 10 lines, 141B]
+└── Cargo.toml [4 lines, 62B]
 ```
 
-**Output (JSON):**
+**Output (JSON):** the root node itself, see [output.md](output.md#tree-only-json).
 ```json
 {
-  "tree": {
-    "name": "project",
-    "kind": "directory",
-    "children": [...]
-  }
+  "name": "project",
+  "path": "project",
+  "kind": "directory",
+  "children": [...]
 }
 ```
 
@@ -81,18 +87,21 @@ project/
 Extract API signatures from source files.
 
 ```
-pith codemap [PATH] [OPTIONS]
+Usage: pith codemap [OPTIONS] [PATH]
 
-ARGS:
-    <PATH>    Root directory to scan [default: .]
+Arguments:
+  [PATH]  Root directory to scan [default: .]
 
-OPTIONS:
-    --json               Output as JSON
-    --include-docs       Include doc comments
-    --include-private    Include private items (default: public only)
-    --lang <LANG>        Filter to specific language(s) [possible values: rust, typescript, tsx, javascript, jsx, python, go]
-    -h, --help           Print help
+Options:
+      --json                 Output as JSON
+      --include-docs         Include doc comments
+      --include-private      Include private items
+      --encoding <ENCODING>  Token encoding for token summary [default: cl100k] [possible values: cl100k, o200k]
+      --lang <LANG>          Filter to specific language(s); typescript includes tsx, javascript includes jsx [possible values: rust, typescript, tsx, javascript, jsx, python, go]
+  -h, --help                 Print help
 ```
+
+`--lang` takes a comma-separated list and can be repeated. `rs`, `ts`, `js` and `py` are accepted as aliases. `tsx` and `jsx` are narrower filters; there is no way to ask for `.ts` without `.tsx`.
 
 **Examples:**
 
@@ -111,43 +120,60 @@ pith codemap ./project --json
 ```
 
 **Output (default):**
-```xml
-<codemaps>
+```
+<codemaps root="project">
+Signatures without bodies, after their source line ranges.
+
+## src/utils/helpers.rs
+imports: std, std::path
+6-8 pub fn read_file(path: &Path) -> io::Result<String>
+
 ## src/lib.rs
+imports: std::collections, anyhow
+8-12  pub struct Config { pub name: String, pub timeout: Duration, .. }
+        impl Debug, Clone
+16-18   pub fn new() -> Self
+28-33 pub async fn process<T: Display>(config: &Config, data: T) -> Result<Output> where T: Clone + Send
+.. 1 private
 
-### Imports
-- use std::collections::HashMap
+## src/main.rs
+imports: project
+.. 1 private
 
-### Declarations
-
-#### pub struct Config (lines 7-10)
-Fields:
-- pub name: String
-- pub timeout: Duration
-
-#### pub fn process(input: &str) -> Result<Output> (line 15)
+## tests/integration.rs
+imports: project
+3-5 pub fn fixture() -> Config
+.. 1 private
 
 </codemaps>
+
+<token_summary>
+Total: 202 tokens (codemaps 182)
+</token_summary>
 ```
 
 ### context
 
-Generate full context including tree and codemaps.
+Generate full context including tree, codemaps and the source of selected files.
 
 ```
-pith context [PATH] [OPTIONS]
+Usage: pith context [OPTIONS] [PATH]
 
-ARGS:
-    <PATH>    Root directory to scan [default: .]
+Arguments:
+  [PATH]  Root directory to scan [default: .]
 
-OPTIONS:
-    --json               Output as JSON
-    --include-docs       Include doc comments
-    --include-private    Include private items
-    --select <GLOB>      Select files for full content inclusion
-    --lang <LANG>        Filter to specific language(s)
-    -h, --help           Print help
+Options:
+      --json                 Output as JSON
+      --include-docs         Include doc comments
+      --include-private      Include private items
+      --encoding <ENCODING>  Token encoding for token summary [default: cl100k] [possible values: cl100k, o200k]
+      --select <PATTERN>     Include the full content of matching text files. Takes a path or a glob, relative to PATH or as displayed; `*` does not match `/`, `**` does, and a leading `!` excludes. Can be repeated
+      --budget <TOKENS>      Reduce detail until the output fits this many tokens, least important files first
+      --lang <LANG>          Filter to specific language(s); typescript includes tsx, javascript includes jsx [possible values: rust, typescript, tsx, javascript, jsx, python, go]
+  -h, --help                 Print help
 ```
+
+`--budget` cannot be combined with `--json`. How it cuts is described in [output.md](output.md#fitting-a-budget). `--lang` filters codemaps, not the file tree or `--select`.
 
 **Examples:**
 
@@ -158,46 +184,83 @@ pith context ./project
 # With selected files
 pith context ./project --select "src/**/*.rs"
 
+# Fit a token budget
+pith context ./project --budget 20000
+
 # JSON output
 pith context ./project --json
 ```
 
-**Output:**
-```xml
-<file_map>
-project/
-├── src/
-│   ├── lib.rs [rust, 245 lines, 2.3KB] +
-│   └── main.rs [rust, 89 lines, 1.1KB] +
-└── Cargo.toml [toml, 25 lines, 512B]
+**Output** of `pith context project --select "src/utils/*.rs"`:
+```
+<file_map root="project">
+Files with line counts. * = full source included below.
 
-Legend: * = selected, + = has codemap
+src/
+  utils/
+    helpers.rs 8 *
+  lib.rs 33
+  main.rs 6
+tests/
+  integration.rs 10
+Cargo.toml 4
 </file_map>
 
 <codemaps>
-...
+Signatures without bodies, after their source line ranges.
+
+## src/lib.rs
+imports: std::collections, anyhow
+8-12  pub struct Config { pub name: String, pub timeout: Duration, .. }
+        impl Debug, Clone
+16-18   pub fn new() -> Self
+28-33 pub async fn process<T: Display>(config: &Config, data: T) -> Result<Output> where T: Clone + Send
+.. 1 private
+
+## src/main.rs
+imports: project
+.. 1 private
+
+## tests/integration.rs
+imports: project
+3-5 pub fn fixture() -> Config
+.. 1 private
+
 </codemaps>
 
+<selected_files>
+<file path="src/utils/helpers.rs" lines="8">
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/// Read a whole file.
+pub fn read_file(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path)
+}
+</file>
+</selected_files>
+
 <token_summary>
-Total: 1,456 tokens
+Total: 309 tokens (file map 60, codemaps 147, selected files 72)
 </token_summary>
 ```
 
 ### tokens
 
-Count tokens for files.
+Count tokens of every text file, whatever its language. Binary files, lock files and other blocklisted names are left out silently; `*.min.*`, unreadable and non-UTF-8 files are left out with a warning. A file given as `PATH` is counted whatever its name.
 
 ```
-pith tokens [PATH] [OPTIONS]
+Usage: pith tokens [OPTIONS] [PATH]
 
-ARGS:
-    <PATH>    Root directory or file to count [default: .]
+Arguments:
+  [PATH]  Root directory or file to count [default: .]
 
-OPTIONS:
-    --json               Output as JSON
-    --encoding <ENC>     Token encoding [default: cl100k] [possible values: cl100k, o200k]
-    --per-file           Show per-file breakdown
-    -h, --help           Print help
+Options:
+      --json                 Output as JSON
+      --encoding <ENCODING>  Token encoding [default: cl100k] [possible values: cl100k, o200k]
+      --per-file             Show per-file breakdown
+  -h, --help                 Print help
 ```
 
 **Examples:**
@@ -218,25 +281,30 @@ pith tokens ./project --json --per-file
 
 **Output (default):**
 ```
-Total tokens: 12,345
+Total: 310 tokens
 ```
 
-**Output (per-file):**
+**Output (per-file):** in tree order
 ```
-src/lib.rs: 2,345 tokens
-src/main.rs: 1,234 tokens
-src/utils/helpers.rs: 567 tokens
-Total: 4,146 tokens
+project/src/utils/helpers.rs: 48 tokens
+project/src/lib.rs: 175 tokens
+project/src/main.rs: 26 tokens
+project/tests/integration.rs: 38 tokens
+project/Cargo.toml: 23 tokens
+Total: 310 tokens
 ```
 
-**Output (JSON):**
+**Output (JSON):** `files` only with `--per-file`
 ```json
 {
-  "total": 4146,
+  "total": 310,
+  "encoding": "cl100k_base",
   "files": {
-    "src/lib.rs": 2345,
-    "src/main.rs": 1234,
-    "src/utils/helpers.rs": 567
+    "project/Cargo.toml": 23,
+    "project/src/lib.rs": 175,
+    "project/src/main.rs": 26,
+    "project/src/utils/helpers.rs": 48,
+    "project/tests/integration.rs": 38
   }
 }
 ```
@@ -246,49 +314,51 @@ Total: 4,146 tokens
 Show supported languages and their extensions.
 
 ```
-pith languages [OPTIONS]
+Usage: pith languages [OPTIONS]
 
-OPTIONS:
-    --json    Output as JSON
-    -h, --help    Print help
+Options:
+      --json  Output as JSON
+  -h, --help  Print help
 ```
 
 **Output (default):**
 ```
 Supported languages:
-  rust        .rs
-  typescript  .ts
-  tsx         .tsx
-  javascript  .js, .mjs, .cjs
-  jsx         .jsx
-  python      .py, .pyi
-  go          .go
+  rust         .rs
+  typescript   .ts, .mts, .cts
+  tsx          .tsx
+  javascript   .js, .mjs, .cjs
+  jsx          .jsx
+  python       .py, .pyi
+  go           .go
 ```
 
-**Output (JSON):**
+**Output (JSON):** pretty-printed; condensed here
 ```json
 {
   "languages": [
-    { "name": "rust", "extensions": [".rs"] },
-    { "name": "typescript", "extensions": [".ts"] },
-    { "name": "tsx", "extensions": [".tsx"] },
-    { "name": "javascript", "extensions": [".js", ".mjs", ".cjs"] },
-    { "name": "jsx", "extensions": [".jsx"] },
-    { "name": "python", "extensions": [".py", ".pyi"] },
-    { "name": "go", "extensions": [".go"] }
+    { "extensions": [".rs"], "name": "rust" },
+    { "extensions": [".ts", ".mts", ".cts"], "name": "typescript" },
+    { "extensions": [".tsx"], "name": "tsx" },
+    { "extensions": [".js", ".mjs", ".cjs"], "name": "javascript" },
+    { "extensions": [".jsx"], "name": "jsx" },
+    { "extensions": [".py", ".pyi"], "name": "python" },
+    { "extensions": [".go"], "name": "go" }
   ]
 }
 ```
 
-## Global Options
+### completions
 
-These options apply to all commands:
+Generate shell completions, see [Shell Completion](#shell-completion).
+
+## Global Options
 
 | Flag | Description |
 |------|-------------|
-| `-h, --help` | Print help information |
-| `-V, --version` | Print version information |
-| `--json` | Output as JSON (available on most commands) |
+| `-h, --help` | Print help information (every command) |
+| `-V, --version` | Print version information (`pith` itself only) |
+| `--json` | Output as JSON (every command except `completions`) |
 
 ## Exit Codes
 
@@ -296,10 +366,12 @@ These options apply to all commands:
 |------|---------|
 | 0 | Success |
 | 1 | General error |
-| 2 | Invalid arguments |
+| 2 | Invalid arguments, including a bad `--select` pattern |
 | 3 | Path not found |
-| 4 | Permission denied |
-| 5 | No supported files found |
+| 4 | Permission denied on the scan path |
+| 5 | Nothing to output: no codemap and no selected file |
+
+`tree` and `tokens` succeed on an empty directory. A reader that closes the pipe early, such as `head`, is not an error.
 
 ## Piping and Redirection
 
@@ -316,22 +388,33 @@ pith context ./project > context.txt
 pith codemap ./project --json | jq '.codemaps[].path'
 ```
 
-## Glob Patterns
+## Select Patterns
 
-The `--select` flag accepts glob patterns:
+`--select` accepts paths and glob patterns, matched against the path below `PATH`, the path as displayed, and the absolute path:
 
 | Pattern | Matches |
 |---------|---------|
+| `src/lib.rs` | That file |
+| `src` or `src/` | All files below `src/` |
 | `*.rs` | All .rs files in root |
 | `**/*.rs` | All .rs files recursively |
 | `src/**/*.rs` | All .rs files under src/ |
 | `src/*.{rs,ts}` | .rs and .ts files in src/ |
 | `!**/test_*.rs` | Exclude test files |
 
+- `*` does not match `/`; `**` does.
+- A pattern that is the path of an existing file or directory is taken literally, so `app/[slug].ts` works.
+- Exclusions apply after all inclusions, whatever their order. Only exclusions is an error.
+- Any text file in the file tree can be selected, with or without a supported language. Files that `context` does not list, being hidden or ignored, cannot. Nor can symlinks, shown as `name -> target`; select the target instead.
+- Blocklisted names (lock files, images; see [filter.md](filter.md#extension-blocklist)) must be named exactly, not by wildcard or directory.
+- Selecting a generated or minified file overrides that heuristic for its source, but it still gets no codemap.
+- A pattern that selects nothing is a warning.
+
 ## Implementation with clap
 
 ```rust
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 
 #[derive(Parser)]
 #[command(name = "pith")]
@@ -358,7 +441,7 @@ enum Commands {
         #[arg(long)]
         no_metadata: bool,
 
-        /// Include hidden files and directories
+        /// Include hidden files and directories (never .git)
         #[arg(long)]
         include_hidden: bool,
 
@@ -385,9 +468,13 @@ enum Commands {
         #[arg(long)]
         include_private: bool,
 
-        /// Filter to specific language(s)
+        /// Token encoding for token summary
+        #[arg(long, default_value = "cl100k")]
+        encoding: EncodingArg,
+
+        /// Filter to specific language(s); typescript includes tsx, javascript includes jsx
         #[arg(long, value_delimiter = ',')]
-        lang: Vec<Language>,
+        lang: Vec<LanguageArg>,
     },
 
     /// Generate full context (tree + codemaps)
@@ -408,16 +495,26 @@ enum Commands {
         #[arg(long)]
         include_private: bool,
 
-        /// Select files for full content inclusion
-        #[arg(long)]
+        /// Token encoding for token summary
+        #[arg(long, default_value = "cl100k")]
+        encoding: EncodingArg,
+
+        /// Include the full content of matching text files. Takes a path or a glob,
+        /// relative to PATH or as displayed; `*` does not match `/`, `**` does, and a
+        /// leading `!` excludes. Can be repeated
+        #[arg(long, value_name = "PATTERN")]
         select: Vec<String>,
 
-        /// Filter to specific language(s)
+        /// Reduce detail until the output fits this many tokens, least important files first
+        #[arg(long, value_name = "TOKENS", conflicts_with = "json")]
+        budget: Option<usize>,
+
+        /// Filter to specific language(s); typescript includes tsx, javascript includes jsx
         #[arg(long, value_delimiter = ',')]
-        lang: Vec<Language>,
+        lang: Vec<LanguageArg>,
     },
 
-    /// Count tokens for files
+    /// Count tokens for text files, except lock files and *.min.*
     Tokens {
         /// Root directory or file to count
         #[arg(default_value = ".")]
@@ -429,7 +526,7 @@ enum Commands {
 
         /// Token encoding
         #[arg(long, default_value = "cl100k")]
-        encoding: Encoding,
+        encoding: EncodingArg,
 
         /// Show per-file breakdown
         #[arg(long)]
@@ -442,12 +539,40 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Generate shell completions
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum LanguageArg {
+    #[value(alias = "rs")]
+    Rust,
+    #[value(alias = "ts")]
+    Typescript,
+    Tsx,
+    #[value(alias = "js")]
+    Javascript,
+    Jsx,
+    #[value(alias = "py")]
+    Python,
+    Go,
+}
+
+#[derive(Clone, ValueEnum)]
+enum EncodingArg {
+    Cl100k,
+    O200k,
 }
 ```
 
 ## Error Output
 
-Errors go to stderr, allowing stdout to be piped:
+Errors and warnings go to stderr, allowing stdout to be piped:
 
 ```bash
 pith codemap ./nonexistent 2>/dev/null | llm "..."
@@ -458,24 +583,36 @@ Error format:
 error: path not found: ./nonexistent
 ```
 
-With `--json`, errors are also JSON:
+With `--json`, each stderr line is JSON too:
 ```json
-{ "error": "path not found: ./nonexistent" }
+{"error":"path not found: ./nonexistent"}
 ```
+
+Files missing from the output are summarized in one warning, with up to three paths per reason:
+```
+warning: skipped 5 paths: binary content (mix/bin.rs); generated file (mix/gen.go); minified content (mix/dist/b.js, mix/dist/c.min.js); not UTF-8 (mix/u16.py)
+```
+
+Each `--select` pattern without a match gets its own:
+```
+warning: --select 'nope' matched no text file
+```
+
+Invalid arguments are reported by clap in its own format, also with `--json`.
 
 ## Shell Completion
 
-Generate shell completions:
+Generate shell completions for bash, elvish, fish, powershell or zsh:
 
 ```bash
 # Bash
-pith --generate-completion bash > /etc/bash_completion.d/pith
+pith completions bash > /etc/bash_completion.d/pith
 
 # Zsh
-pith --generate-completion zsh > ~/.zfunc/_pith
+pith completions zsh > ~/.zfunc/_pith
 
 # Fish
-pith --generate-completion fish > ~/.config/fish/completions/pith.fish
+pith completions fish > ~/.config/fish/completions/pith.fish
 ```
 
 ## Examples
@@ -499,17 +636,17 @@ pith context . | pbcopy  # macOS
 pith context . | xclip   # Linux
 ```
 
-### Token Budget Check
+### Largest Files
 
 ```bash
-pith tokens . --per-file | sort -t: -k2 -n -r | head -10
+pith tokens . --per-file | grep -v '^Total: ' | sort -t: -k2 -n -r | head -10
 ```
 
 ### JSON Processing
 
 ```bash
-# Get all function names
-pith codemap . --json | jq '.codemaps[].declarations[] | select(.kind == "function") | .name'
+# Get all top-level function names
+pith codemap . --json | jq -r '.codemaps[].declarations[] | select(.kind == "function") | .name'
 
 # Count declarations per file
 pith codemap . --json | jq '.codemaps | map({path: .path, count: (.declarations | length)})'

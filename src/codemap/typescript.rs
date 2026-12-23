@@ -2280,7 +2280,7 @@ export { foo as bar };
 export {};
 export default foo;";
         let extraction = run(code, Language::TypeScript, false);
-        assert!(extraction.declarations.is_empty());
+        assert_eq!(extraction.declarations.as_slice(), []);
         let imports: Vec<_> = extraction
             .imports
             .iter()

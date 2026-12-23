@@ -661,7 +661,7 @@ impl<'a, 't> Extractor<'a, 't> {
                     let id = self.scopes.len();
                     self.scopes.push(Scope {
                         // Test code must not add to the types it exercises.
-                        parent: Some(scope).filter(|_| !self.is_test_only(&item)),
+                        parent: (!self.is_test_only(&item)).then_some(scope),
                         ..Scope::default()
                     });
                     self.scopes[scope].modules.insert(name, id);
@@ -2015,7 +2015,7 @@ pub async fn fetch_data() -> Result<(), Error> {}
              impl P { pub(super) fn m(&self) {} }";
         let decls = public(code);
         assert_eq!(headers(&decls), ["pub struct P"]);
-        assert!(decls[0].children().is_empty());
+        assert_eq!(decls[0].children(), []);
         let Declaration::Struct { fields, .. } = &decls[0] else {
             panic!("expected struct");
         };
@@ -2088,7 +2088,7 @@ pub async fn fetch_data() -> Result<(), Error> {}
         // Test modules appear on request, without affecting what they test.
         let decls = all(code);
         assert_eq!(decls.len(), 6);
-        assert!(implements(&decls[1]).is_empty());
+        assert_eq!(implements(&decls[1]), [""; 0]);
         assert_eq!(headers(decls[5].children()), ["impl Clone for Dup"]);
     }
 
@@ -2410,7 +2410,7 @@ pub async fn fetch_data() -> Result<(), Error> {}
         // set, Private and method, Closed and its impl, inner and X, and f.
         assert_eq!(extraction.hidden, 8);
         // A private trait stays out of the implemented ones.
-        assert!(implements(&extraction.declarations[0]).is_empty());
+        assert_eq!(implements(&extraction.declarations[0]), [""; 0]);
         assert_eq!(extract_with(code, false, true).hidden, 0);
     }
 

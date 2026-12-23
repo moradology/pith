@@ -342,12 +342,13 @@ mod tests {
 
     #[test]
     fn test_python_packages_hide_their_modules() {
-        let maps = vec![
-            python("app/__init__.py", ""),
-            python("app/io/__init__.py", ""),
-            python("app/io/rasterio.py", ""),
-            python("tool.py", ""),
+        let paths = [
+            "app/__init__.py",
+            "app/io/__init__.py",
+            "app/io/rasterio.py",
+            "tool.py",
         ];
+        let maps: Vec<Codemap> = paths.iter().map(|path| python(path, "")).collect();
         let refs: Vec<&Codemap> = maps.iter().collect();
         let project = Project::new(Path::new("no/such/root"), &refs);
         for (source, expected) in [
@@ -368,11 +369,15 @@ mod tests {
 
     #[test]
     fn test_modules_among_the_names_count_as_imported() {
-        let maps = vec![
-            python("models.py", ""),
-            python("a.py", "from . import models\n"),
-            python("b.py", "from . import models as m\n"),
+        let files = [
+            ("models.py", ""),
+            ("a.py", "from . import models\n"),
+            ("b.py", "from . import models as m\n"),
         ];
+        let maps: Vec<Codemap> = files
+            .iter()
+            .map(|(path, code)| python(path, code))
+            .collect();
         let refs: Vec<&Codemap> = maps.iter().collect();
         let project = Project::new(Path::new("no/such/root"), &refs);
         assert_eq!(importers(&refs, &project), [2, 0, 0]);

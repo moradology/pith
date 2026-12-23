@@ -1190,7 +1190,7 @@ class K:
                 "class K"
             ]
         );
-        assert!(decls[6].children().is_empty());
+        assert_eq!(decls[6].children(), []);
     }
 
     #[test]

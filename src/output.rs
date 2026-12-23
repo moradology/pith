@@ -996,7 +996,7 @@ mod tests {
             ..Default::default()
         };
         let output = format_output(None, &[], &[], &opts, Encoding::default());
-        assert!(output.is_empty());
+        assert_eq!(output, "");
     }
 
     #[test]

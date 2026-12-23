@@ -265,7 +265,7 @@ impl Pith {
                 let expected = reason == RejectReason::BinaryContent
                     && language.is_none()
                     && selection != Selection::Exact;
-                loaded.rejected = Some(reason).filter(|_| !expected);
+                loaded.rejected = (!expected).then_some(reason);
                 return loaded;
             }
         };
@@ -628,7 +628,7 @@ pub fn process(config: &Config) -> String {
         assert_eq!(Pith::new(dir.path()).extract().unwrap().len(), 2);
         let counts = Pith::new(dir.path()).count_tokens().unwrap();
         assert_eq!(counts.files.len(), 2);
-        assert!(counts.skipped.is_empty());
+        assert_eq!(counts.skipped, []);
     }
 
     #[test]
@@ -671,7 +671,7 @@ pub fn process(config: &Config) -> String {
             relative(&dir, result.selected_files.iter().map(|f| f.path.as_path())),
             ["Cargo.toml", "Dockerfile", "gen.go", "lib.min.js"]
         );
-        assert!(result.skipped.is_empty());
+        assert_eq!(result.skipped, []);
 
         // Naming a blocklisted file selects it; a binary file is reported.
         let result = build(&["Cargo.lock", "blob.dat", "*.rs"]);

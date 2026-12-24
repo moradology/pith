@@ -3,11 +3,10 @@
 //! Provides types for representing directory structures and
 //! functions for rendering them with box-drawing characters.
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::filter::Language;
+use crate::filter::{detect_language, Language};
 
 /// The type of a filesystem node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,7 +15,13 @@ pub enum NodeKind {
     File {
         extension: Option<String>,
         size: u64,
+        /// Line count, `None` for binary or unreadable files.
         lines: Option<usize>,
+    },
+    /// A symbolic link that was not followed.
+    Symlink {
+        /// Where it points, as stored in the link. `None` if unreadable.
+        target: Option<PathBuf>,
     },
 }
 
@@ -37,9 +42,10 @@ impl NodeKind {
 pub struct FileNode {
     /// File or directory name (not full path).
     pub name: String,
-    /// Full path from root.
+    /// Path as displayed: the scan path plus the path below it, without a
+    /// leading `./`.
     pub path: PathBuf,
-    /// Type of node (file or directory).
+    /// Type of node (file, directory or symlink).
     pub kind: NodeKind,
     /// Child nodes (empty for files). Vec needed for recursive type.
     children: Vec<FileNode>,
@@ -76,6 +82,20 @@ impl FileNode {
         }
     }
 
+    /// Create a new node for a symbolic link that was not followed.
+    pub fn symlink(
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        target: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            path: path.into(),
+            kind: NodeKind::Symlink { target },
+            children: Vec::new(),
+        }
+    }
+
     /// Check if this is a directory.
     pub fn is_directory(&self) -> bool {
         self.kind.is_directory()
@@ -96,17 +116,38 @@ impl FileNode {
         &self.children
     }
 
-    /// Sort children: directories first, then alphabetically.
+    /// Sort children recursively: directories first, then alphabetically,
+    /// ignoring case except to break ties.
     pub fn sort_children(&mut self) {
-        self.children.sort_by(|a, b| match (&a.kind, &b.kind) {
-            (NodeKind::Directory, NodeKind::File { .. }) => Ordering::Less,
-            (NodeKind::File { .. }, NodeKind::Directory) => Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        });
+        self.children
+            .sort_by_cached_key(|c| (!c.is_directory(), c.name.to_lowercase(), c.name.clone()));
 
-        // Recursively sort children's children
         for child in &mut self.children {
             child.sort_children();
+        }
+    }
+
+    /// All files in this tree, in rendering order.
+    pub fn files(&self) -> Vec<&FileNode> {
+        fn collect<'a>(node: &'a FileNode, files: &mut Vec<&'a FileNode>) {
+            if node.is_file() {
+                files.push(node);
+            }
+            for child in &node.children {
+                collect(child, files);
+            }
+        }
+        let mut files = Vec::new();
+        collect(self, &mut files);
+        files
+    }
+
+    /// Detected language if this is a file in a supported one.
+    pub fn language(&self) -> Option<Language> {
+        if self.is_file() {
+            detect_language(&self.path)
+        } else {
+            None
         }
     }
 
@@ -114,7 +155,7 @@ impl FileNode {
     pub fn extension(&self) -> Option<&str> {
         match &self.kind {
             NodeKind::File { extension, .. } => extension.as_deref(),
-            NodeKind::Directory => None,
+            NodeKind::Directory | NodeKind::Symlink { .. } => None,
         }
     }
 
@@ -122,7 +163,7 @@ impl FileNode {
     pub fn size(&self) -> Option<u64> {
         match &self.kind {
             NodeKind::File { size, .. } => Some(*size),
-            NodeKind::Directory => None,
+            NodeKind::Directory | NodeKind::Symlink { .. } => None,
         }
     }
 
@@ -130,14 +171,24 @@ impl FileNode {
     pub fn file_count(&self) -> usize {
         match &self.kind {
             NodeKind::File { .. } => 1,
+            NodeKind::Symlink { .. } => 0,
             NodeKind::Directory => self.children.iter().map(|c| c.file_count()).sum(),
         }
+    }
+
+    /// Levels below this node: 0 for a file or an empty directory.
+    pub fn depth(&self) -> usize {
+        self.children()
+            .iter()
+            .map(|child| child.depth() + 1)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Count total directories in this tree.
     pub fn directory_count(&self) -> usize {
         match &self.kind {
-            NodeKind::File { .. } => 0,
+            NodeKind::File { .. } | NodeKind::Symlink { .. } => 0,
             NodeKind::Directory => {
                 1 + self
                     .children
@@ -234,20 +285,20 @@ fn render_node(
         output.push('/');
     }
 
-    // Add metadata for files
-    if let NodeKind::File {
-        extension,
-        size,
-        lines,
+    if let NodeKind::Symlink {
+        target: Some(target),
     } = &node.kind
     {
+        output.push_str(&format!(" -> {}", target.display()));
+    }
+
+    // Add metadata for files
+    if let NodeKind::File { size, lines, .. } = &node.kind {
         let mut metadata = Vec::new();
 
         if options.show_language {
-            if let Some(ext) = extension {
-                if let Ok(lang) = ext.parse::<Language>() {
-                    metadata.push(lang.to_string());
-                }
+            if let Some(lang) = node.language() {
+                metadata.push(lang.to_string());
             }
         }
 
@@ -344,7 +395,7 @@ pub fn format_number(n: usize) -> String {
 
 /// Detect language from a path (convenience wrapper).
 pub fn detect_language_from_path(path: &Path) -> Option<Language> {
-    crate::filter::detect_language(path)
+    detect_language(path)
 }
 
 #[cfg(test)]
@@ -414,6 +465,43 @@ mod tests {
         // Then files alphabetically
         assert_eq!(dir.children[1].name, "a.rs");
         assert_eq!(dir.children[2].name, "z.rs");
+    }
+
+    #[test]
+    fn test_sort_is_deterministic_for_names_differing_in_case() {
+        let file = |name: &str| FileNode::file(name, name, None, 0, None);
+        for names in [["B.md", "b.md", "a.md"], ["b.md", "a.md", "B.md"]] {
+            let mut dir = FileNode::directory("d", "d");
+            for name in names {
+                dir.add_child(file(name));
+            }
+            dir.sort_children();
+            let sorted: Vec<&str> = dir.files().iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(sorted, ["a.md", "B.md", "b.md"]);
+        }
+    }
+
+    #[test]
+    fn test_render_symlinks_and_language_of_every_extension() {
+        let mut root = FileNode::directory("p", "p");
+        root.add_child(FileNode::symlink("a.rs", "p/a.rs", Some("src/a.rs".into())));
+        root.add_child(FileNode::symlink("b", "p/b", None));
+        for name in ["c.mjs", "d.pyi", "e.toml"] {
+            let path = format!("p/{name}");
+            root.add_child(FileNode::file(name, path, None, 1, Some(1)));
+        }
+        root.sort_children();
+
+        assert_eq!(
+            render_tree(&root, &RenderOptions::with_metadata()),
+            "p/\n\
+             ├── a.rs -> src/a.rs\n\
+             ├── b\n\
+             ├── c.mjs [javascript, 1 lines, 1B]\n\
+             ├── d.pyi [python, 1 lines, 1B]\n\
+             └── e.toml [1 lines, 1B]\n"
+        );
+        assert_eq!((root.file_count(), root.directory_count()), (3, 1));
     }
 
     #[test]
@@ -524,7 +612,7 @@ mod tests {
         assert_eq!(format_number(0), "0");
         assert_eq!(format_number(999), "999");
         assert_eq!(format_number(1000), "1,000");
-        assert_eq!(format_number(1234567), "1,234,567");
+        assert_eq!(format_number(1_234_567), "1,234,567");
     }
 
     #[test]

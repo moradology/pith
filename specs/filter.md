@@ -8,16 +8,16 @@ Determine which files should be processed for codemap extraction using a layered
 
 ```
      ┌─────────────────────────────────────────┐
-     │ 1. Extension blocklist (instant skip)  │
+     │ 1. Blocklist (instant skip)             │
      │    .png .jpg .wasm .so .exe .zip .lock  │
      ├─────────────────────────────────────────┤
      │ 2. Extension allowlist (attempt parse)  │
      │    .rs .ts .tsx .js .jsx .py .go        │
      ├─────────────────────────────────────────┤
      │ 3. Heuristics (before parsing)          │
-     │    - Null bytes in first 1KB → binary   │
-     │    - Any line > 500 chars → minified    │
-     │    - Contains generated markers → skip  │
+     │    - Null bytes → binary                │
+     │    - Mostly long lines → minified       │
+     │    - Marked in header → generated       │
      └─────────────────────────────────────────┘
 ```
 
@@ -34,20 +34,30 @@ pub enum FilterResult {
 pub enum RejectReason {
     BlocklistedExtension,
     UnknownExtension,
+    NoExtension,
     BinaryContent,
     MinifiedContent,
     GeneratedFile,
+    NotUtf8,
+    Unreadable,
 }
 ```
 
-### FilterOptions
+`should_process` never returns `NotUtf8` or `Unreadable`; the builder and walker use them to report files they could not load.
+
+### Language
 
 ```rust
-pub struct FilterOptions {
-    pub additional_extensions: HashMap<String, Language>,
-    pub skip_heuristics: bool,
-}
+pub enum Language { Rust, TypeScript, Tsx, JavaScript, Jsx, Python, Go }
 ```
+
+| Method | Returns |
+|--------|---------|
+| `Language::all()` | Every language |
+| `extensions()` | Its extensions, without dot |
+| `includes(other)` | Whether filtering by it keeps `other`: itself, plus Tsx for TypeScript and Jsx for JavaScript |
+
+It parses from its name or from `rs`, `ts`, `js` or `py`.
 
 ## Functions
 
@@ -59,20 +69,31 @@ pub fn should_process(path: &Path, content: Option<&[u8]>) -> FilterResult
 
 **Preconditions:**
 - `path` is a file path
-- `content` is first 1KB of file (for heuristics), or None to skip heuristics
+- `content` is the whole file, or None to skip heuristics. A prefix can look minified when the file is not
 
 **Postconditions:**
 - Returns `Accept(language)` if file should be processed
 - Returns `Reject(reason)` otherwise
 
-### is_blocklisted
+### passes_extension_filter
 
 ```rust
-pub fn is_blocklisted(extension: &str) -> bool
+pub fn passes_extension_filter(path: &Path) -> Option<Language>
 ```
 
 **Postconditions:**
-- Returns `true` if extension is in blocklist
+- Returns the language if `should_process(path, None)` accepts the file
+
+### is_blocklisted / is_blocklisted_filename / is_blocklisted_path
+
+```rust
+pub fn is_blocklisted(extension: &str) -> bool
+pub fn is_blocklisted_filename(filename: &str) -> bool
+pub fn is_blocklisted_path(path: &Path) -> bool
+```
+
+**Postconditions:**
+- Return `true` if the extension, the file name, or either of them is in the blocklist
 
 ### detect_language
 
@@ -100,7 +121,7 @@ pub fn is_minified(content: &[u8]) -> bool
 ```
 
 **Postconditions:**
-- Returns `true` if any line exceeds 500 characters
+- Returns `true` if long lines make up most of the content
 
 ### is_generated
 
@@ -109,20 +130,21 @@ pub fn is_generated(content: &[u8]) -> bool
 ```
 
 **Postconditions:**
-- Returns `true` if content contains generated file markers
+- Returns `true` if the header comment marks the file as generated
 
 ## Extension Blocklist
 
-Extensions that are always rejected:
+Always rejected:
 
 ### Binary Formats
 ```
-.png .jpg .jpeg .gif .webp .ico .svg
-.wasm .so .dll .dylib .exe .bin
-.zip .tar .gz .bz2 .xz .7z .rar
-.pdf .doc .docx .xls .xlsx
-.mp3 .mp4 .wav .avi .mov
+.png .jpg .jpeg .gif .webp .ico .svg .bmp .tiff
+.wasm .so .dll .dylib .exe .bin .o .a .lib .pyc .pyo
+.zip .tar .gz .bz2 .xz .7z .rar .tgz
+.pdf .doc .docx .xls .xlsx .ppt .pptx
+.mp3 .mp4 .wav .avi .mov .mkv .flac .ogg
 .ttf .otf .woff .woff2 .eot
+.db .sqlite .sqlite3
 ```
 
 ### Lock Files
@@ -130,17 +152,21 @@ Extensions that are always rejected:
 .lock
 package-lock.json
 yarn.lock
+pnpm-lock.yaml
 Cargo.lock
 poetry.lock
 Gemfile.lock
+composer.lock
 ```
 
 ### Other
 ```
-.min.js .min.css
 .map
-.d.ts (type declarations, optionally include)
 ```
+
+Names whose stem ends in `.min` (`bundle.min.js`, `site.min.css`) are rejected as `MinifiedContent`. Type declarations (`.d.ts`) are processed as TypeScript.
+
+The blocklist also applies to `pith tokens`, to wildcards in `--select`, and to the tree of `pith context`, which only counts files with these extensions.
 
 ## Extension Allowlist
 
@@ -149,25 +175,22 @@ Extensions that are processed, mapped to languages:
 | Extension | Language |
 |-----------|----------|
 | `.rs` | Rust |
-| `.ts` | TypeScript |
+| `.ts`, `.mts`, `.cts` | TypeScript |
 | `.tsx` | Tsx |
-| `.js` | JavaScript |
+| `.js`, `.mjs`, `.cjs` | JavaScript |
 | `.jsx` | Jsx |
-| `.mjs` | JavaScript |
-| `.cjs` | JavaScript |
-| `.py` | Python |
-| `.pyi` | Python |
+| `.py`, `.pyi` | Python |
 | `.go` | Go |
 
 ## Heuristics
 
 ### Binary Detection
 
-Check first 1KB for null bytes (0x00):
+Check for null bytes (0x00):
 
 ```rust
 pub fn is_binary(content: &[u8]) -> bool {
-    content.iter().any(|&b| b == 0)
+    content.contains(&0)
 }
 ```
 
@@ -175,38 +198,38 @@ pub fn is_binary(content: &[u8]) -> bool {
 
 ### Minified Detection
 
-Check for lines exceeding 500 characters:
+Applies to JavaScript and TypeScript only. A line is long above 500 characters. Content is minified if all of these hold:
 
-```rust
-pub fn is_minified(content: &[u8]) -> bool {
-    content
-        .split(|&b| b == b'\n')
-        .any(|line| line.len() > 500)
-}
-```
+- More than 75% of its characters are in long lines
+- Its average non-blank line is longer than 120 characters
+- At most a tenth of it is spaces
 
-**Rationale:** Minified JavaScript/CSS has very long lines. These files are not useful for codemaps.
+Except when a single long line under 4096 characters stands beside at least 3 other lines.
+
+**Rationale:** Minified files are long lines throughout. One long string in a hand-written file does not count, nor does a long but normally spaced export list, and in other languages long lines are data or prose.
 
 ### Generated File Detection
 
-Check for common generated file markers:
+Check the first 60 lines, up to the first line of code, for a comment line that opens with a marker:
 
 ```rust
 const GENERATED_MARKERS: &[&str] = &[
-    "// Code generated",
-    "// DO NOT EDIT",
-    "# Generated by",
-    "/* Auto-generated */",
-    "// This file is auto-generated",
     "@generated",
-    "// generated from",
+    "auto-generated",
+    "autogenerated",
+    "automatically generated",
+    "code generated by",
+    "code generated from",
+    "do not edit",
+    "generated by",
+    "generated from",
 ];
-
-pub fn is_generated(content: &[u8]) -> bool {
-    let text = std::str::from_utf8(content).unwrap_or("");
-    GENERATED_MARKERS.iter().any(|marker| text.contains(marker))
-}
 ```
+
+- Case is ignored, and so is a leading `This file is`, `This file was` or `This code was`
+- Blank lines, shebangs and lines starting with `#[` may precede the header
+- Code or prose that merely mentions a marker does not count, nor does `generated by` or `generated from` at the start of a line that continues a sentence
+- Django migrations (`Generated by Django`) are exempt, since they are routinely edited
 
 **Rationale:** Generated files (protobuf outputs, codegen) don't need codemaps.
 
@@ -214,25 +237,22 @@ pub fn is_generated(content: &[u8]) -> bool {
 
 ```rust
 pub fn should_process(path: &Path, content: Option<&[u8]>) -> FilterResult {
-    // Get extension
-    let ext = path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase());
-
-    let ext = match ext {
-        Some(e) => e,
-        None => return FilterResult::Reject(RejectReason::UnknownExtension),
-    };
-
     // Layer 1: Blocklist
-    if is_blocklisted(&ext) {
+    if is_blocklisted_path(path) {
         return FilterResult::Reject(RejectReason::BlocklistedExtension);
+    }
+    if path.extension().is_none() {
+        return FilterResult::Reject(RejectReason::NoExtension);
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if stem.to_lowercase().ends_with(".min") {
+            return FilterResult::Reject(RejectReason::MinifiedContent);
+        }
     }
 
     // Layer 2: Allowlist
-    let language = match detect_language(path) {
-        Some(lang) => lang,
-        None => return FilterResult::Reject(RejectReason::UnknownExtension),
+    let Some(language) = detect_language(path) else {
+        return FilterResult::Reject(RejectReason::UnknownExtension);
     };
 
     // Layer 3: Heuristics (if content provided)
@@ -240,11 +260,13 @@ pub fn should_process(path: &Path, content: Option<&[u8]>) -> FilterResult {
         if is_binary(content) {
             return FilterResult::Reject(RejectReason::BinaryContent);
         }
-
-        if is_minified(content) {
+        let minifiable = matches!(
+            language,
+            Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
+        );
+        if minifiable && is_minified(content) {
             return FilterResult::Reject(RejectReason::MinifiedContent);
         }
-
         if is_generated(content) {
             return FilterResult::Reject(RejectReason::GeneratedFile);
         }
@@ -257,64 +279,30 @@ pub fn should_process(path: &Path, content: Option<&[u8]>) -> FilterResult {
 ## Edge Cases
 
 ### No Extension
-Files without extensions are rejected with `UnknownExtension`.
+Files without extensions are rejected with `NoExtension`.
 
 ### Multiple Extensions
-Only the last extension matters: `file.test.ts` → `.ts` → TypeScript
+Only the last extension matters: `file.test.ts` → `.ts` → TypeScript. The exception is `.min`.
 
 ### Case Sensitivity
-Extensions are compared case-insensitively: `.RS` = `.rs`
+Extensions are compared case-insensitively: `.RS` = `.rs`. Blocklisted file names are case-sensitive.
 
 ### Empty Files
 Empty files pass heuristics (no binary content, no long lines, no markers).
 
-### UTF-8 BOM
-Files starting with UTF-8 BOM are not considered binary.
+### Encodings
+A UTF-8 BOM is ignored. Files in any other encoding, including UTF-16, are skipped with reason `NotUtf8`; they are not decoded.
 
 ### Very Large Files
-Only read first 1KB for heuristics. If that passes, proceed with full file for codemap.
+The builder probes the first 64KB for null bytes, so large binaries are not loaded. The heuristics see the whole file.
 
-## Configuration
+## Integration with Builder
 
-### Adding Custom Extensions
+`Pith::build` applies the filter to every file in a wanted language and collects rejections in `PithResult::skipped`:
 
-```rust
-let options = FilterOptions {
-    additional_extensions: [
-        ("vue".to_string(), Language::TypeScript),
-        ("svelte".to_string(), Language::TypeScript),
-    ].into(),
-    skip_heuristics: false,
-};
-```
-
-### Skipping Heuristics
-
-For trusted codebases, skip heuristic checks:
-
-```rust
-let options = FilterOptions {
-    additional_extensions: HashMap::new(),
-    skip_heuristics: true,
-};
-```
-
-## Integration with Walker
-
-Use as a filter in the pipeline:
-
-```rust
-walk(path)
-    .filter_map(|entry| entry.ok())
-    .filter(|entry| entry.file_type == FileType::File)
-    .filter_map(|entry| {
-        let content = read_first_kb(&entry.path).ok();
-        match should_process(&entry.path, content.as_deref()) {
-            FilterResult::Accept(lang) => Some((entry, lang)),
-            FilterResult::Reject(_) => None,
-        }
-    })
-```
+- Files without a supported language are not reported, as nothing was expected of them
+- Selecting a file includes its source despite `MinifiedContent` or `GeneratedFile`, without a codemap and without reporting it
+- Binary, non-UTF-8 and unreadable files cannot be selected
 
 ## Examples
 
@@ -330,8 +318,9 @@ cmd/server.go        → Accept(Go)
 ### Rejected Files
 ```
 assets/logo.png      → Reject(BlocklistedExtension)
-dist/bundle.min.js   → Reject(BlocklistedExtension)  // .min.js blocklisted
-vendor/lib.js        → Reject(MinifiedContent)       // if line > 500 chars
-generated/proto.go   → Reject(GeneratedFile)         // contains "// Code generated"
+dist/bundle.min.js   → Reject(MinifiedContent)       // by name
+vendor/lib.js        → Reject(MinifiedContent)       // mostly long lines
+generated/proto.go   → Reject(GeneratedFile)         // opens with "// Code generated by"
 README.md            → Reject(UnknownExtension)
+Makefile             → Reject(NoExtension)
 ```
